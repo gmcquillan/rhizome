@@ -1,0 +1,383 @@
+use anyhow::Result;
+use rusqlite::{Connection, params};
+use uuid::Uuid;
+
+pub struct FtsIndex {
+    conn: Connection,
+}
+
+#[derive(Debug, Clone)]
+pub struct FtsDocument {
+    pub page_id: Uuid,
+    pub url: String,
+    pub title: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct FtsSearchResult {
+    pub page_id: Uuid,
+    pub url: String,
+    pub title: String,
+    pub snippet: String,
+    pub rank: f64,
+}
+
+impl FtsIndex {
+    pub fn new(conn: Connection) -> Result<Self> {
+        let index = Self { conn };
+        index.init_schema()?;
+        Ok(index)
+    }
+
+    fn init_schema(&self) -> Result<()> {
+        self.conn.execute_batch(
+            r#"
+            -- Main pages table for metadata
+            CREATE TABLE IF NOT EXISTS pages (
+                page_id TEXT PRIMARY KEY,
+                url TEXT NOT NULL UNIQUE,
+                title TEXT NOT NULL,
+                content TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                indexed_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_pages_url ON pages(url);
+            CREATE INDEX IF NOT EXISTS idx_pages_content_hash ON pages(content_hash);
+
+            -- FTS5 virtual table for full-text search
+            CREATE VIRTUAL TABLE IF NOT EXISTS pages_fts USING fts5(
+                url,
+                title,
+                content,
+                content='pages',
+                content_rowid='rowid',
+                tokenize='porter unicode61'
+            );
+
+            -- Triggers to keep FTS in sync
+            CREATE TRIGGER IF NOT EXISTS pages_ai AFTER INSERT ON pages BEGIN
+                INSERT INTO pages_fts(rowid, url, title, content)
+                VALUES (NEW.rowid, NEW.url, NEW.title, NEW.content);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS pages_ad AFTER DELETE ON pages BEGIN
+                INSERT INTO pages_fts(pages_fts, rowid, url, title, content)
+                VALUES ('delete', OLD.rowid, OLD.url, OLD.title, OLD.content);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS pages_au AFTER UPDATE ON pages BEGIN
+                INSERT INTO pages_fts(pages_fts, rowid, url, title, content)
+                VALUES ('delete', OLD.rowid, OLD.url, OLD.title, OLD.content);
+                INSERT INTO pages_fts(rowid, url, title, content)
+                VALUES (NEW.rowid, NEW.url, NEW.title, NEW.content);
+            END;
+            "#,
+        )?;
+
+        Ok(())
+    }
+
+    pub fn index_document(&self, doc: &FtsDocument, content_hash: &str) -> Result<()> {
+        self.conn.execute(
+            r#"
+            INSERT INTO pages (page_id, url, title, content, content_hash)
+            VALUES (?1, ?2, ?3, ?4, ?5)
+            ON CONFLICT(url) DO UPDATE SET
+                page_id = excluded.page_id,
+                title = excluded.title,
+                content = excluded.content,
+                content_hash = excluded.content_hash,
+                updated_at = datetime('now')
+            "#,
+            params![
+                doc.page_id.to_string(),
+                doc.url,
+                doc.title,
+                doc.content,
+                content_hash,
+            ],
+        )?;
+
+        Ok(())
+    }
+
+    pub fn search(&self, query: &str, limit: usize) -> Result<Vec<FtsSearchResult>> {
+        // Prepare query for FTS5 (escape special characters)
+        let fts_query = prepare_fts_query(query);
+
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT
+                p.page_id,
+                p.url,
+                p.title,
+                snippet(pages_fts, 2, '<mark>', '</mark>', '...', 32) as snippet,
+                bm25(pages_fts, 1.0, 2.0, 1.0) as rank
+            FROM pages_fts
+            JOIN pages p ON pages_fts.rowid = p.rowid
+            WHERE pages_fts MATCH ?1
+            ORDER BY rank
+            LIMIT ?2
+            "#,
+        )?;
+
+        let results = stmt.query_map(params![fts_query, limit as i64], |row| {
+            Ok(FtsSearchResult {
+                page_id: row.get::<_, String>(0)?.parse().unwrap_or(Uuid::nil()),
+                url: row.get(1)?,
+                title: row.get(2)?,
+                snippet: row.get(3)?,
+                rank: row.get(4)?,
+            })
+        })?;
+
+        results.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn get_document(&self, url: &str) -> Result<Option<FtsDocument>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT page_id, url, title, content FROM pages WHERE url = ?1",
+        )?;
+
+        let result = stmt.query_row(params![url], |row| {
+            Ok(FtsDocument {
+                page_id: row.get::<_, String>(0)?.parse().unwrap_or(Uuid::nil()),
+                url: row.get(1)?,
+                title: row.get(2)?,
+                content: row.get(3)?,
+            })
+        });
+
+        match result {
+            Ok(doc) => Ok(Some(doc)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn delete_document(&self, url: &str) -> Result<bool> {
+        let rows_affected = self.conn.execute(
+            "DELETE FROM pages WHERE url = ?1",
+            params![url],
+        )?;
+
+        Ok(rows_affected > 0)
+    }
+
+    pub fn is_indexed(&self, content_hash: &str) -> Result<bool> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM pages WHERE content_hash = ?1",
+            params![content_hash],
+            |row| row.get(0),
+        )?;
+
+        Ok(count > 0)
+    }
+
+    pub fn get_stats(&self) -> Result<FtsStats> {
+        let document_count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM pages",
+            [],
+            |row| row.get(0),
+        )?;
+
+        let total_content_length: i64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(LENGTH(content)), 0) FROM pages",
+            [],
+            |row| row.get(0),
+        )?;
+
+        Ok(FtsStats {
+            document_count: document_count as usize,
+            total_content_length: total_content_length as usize,
+        })
+    }
+
+    pub fn rebuild_fts(&self) -> Result<()> {
+        self.conn.execute("INSERT INTO pages_fts(pages_fts) VALUES('rebuild')", [])?;
+        Ok(())
+    }
+}
+
+fn prepare_fts_query(query: &str) -> String {
+    // Split query into terms and wrap each in quotes for exact matching
+    // This handles special characters and provides more predictable results
+    let terms: Vec<String> = query
+        .split_whitespace()
+        .filter(|t| !t.is_empty())
+        .map(|term| {
+            // Remove any existing quotes and special FTS characters
+            let clean: String = term
+                .chars()
+                .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
+                .collect();
+            if clean.is_empty() {
+                String::new()
+            } else {
+                format!("\"{}\"", clean)
+            }
+        })
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    if terms.is_empty() {
+        return String::new();
+    }
+
+    // Join with OR for broader matching
+    terms.join(" OR ")
+}
+
+#[derive(Debug, Clone)]
+pub struct FtsStats {
+    pub document_count: usize,
+    pub total_content_length: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn create_test_index() -> FtsIndex {
+        let conn = Connection::open_in_memory().unwrap();
+        FtsIndex::new(conn).unwrap()
+    }
+
+    #[test]
+    fn test_index_and_search() {
+        let index = create_test_index();
+
+        let doc = FtsDocument {
+            page_id: Uuid::new_v4(),
+            url: "https://example.com/test".to_string(),
+            title: "Test Page".to_string(),
+            content: "This is some test content about Rust programming.".to_string(),
+        };
+
+        index.index_document(&doc, "hash123").unwrap();
+
+        let results = index.search("rust programming", 10).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].url, "https://example.com/test");
+    }
+
+    #[test]
+    fn test_search_no_results() {
+        let index = create_test_index();
+
+        let doc = FtsDocument {
+            page_id: Uuid::new_v4(),
+            url: "https://example.com/test".to_string(),
+            title: "Test Page".to_string(),
+            content: "Content about Python.".to_string(),
+        };
+
+        index.index_document(&doc, "hash123").unwrap();
+
+        let results = index.search("javascript", 10).unwrap();
+        assert!(results.is_empty());
+    }
+
+    #[test]
+    fn test_update_document() {
+        let index = create_test_index();
+
+        let page_id = Uuid::new_v4();
+
+        let doc1 = FtsDocument {
+            page_id,
+            url: "https://example.com/test".to_string(),
+            title: "Original Title".to_string(),
+            content: "Original content".to_string(),
+        };
+
+        index.index_document(&doc1, "hash1").unwrap();
+
+        let doc2 = FtsDocument {
+            page_id,
+            url: "https://example.com/test".to_string(),
+            title: "Updated Title".to_string(),
+            content: "Updated content about Rust".to_string(),
+        };
+
+        index.index_document(&doc2, "hash2").unwrap();
+
+        // Should find with new content
+        let results = index.search("rust", 10).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].title, "Updated Title");
+
+        // Should not find with old content
+        let results = index.search("original", 10).unwrap();
+        assert!(results.is_empty());
+    }
+
+    #[test]
+    fn test_delete_document() {
+        let index = create_test_index();
+
+        let doc = FtsDocument {
+            page_id: Uuid::new_v4(),
+            url: "https://example.com/test".to_string(),
+            title: "Test".to_string(),
+            content: "Test content".to_string(),
+        };
+
+        index.index_document(&doc, "hash").unwrap();
+        assert!(index.get_document("https://example.com/test").unwrap().is_some());
+
+        let deleted = index.delete_document("https://example.com/test").unwrap();
+        assert!(deleted);
+
+        assert!(index.get_document("https://example.com/test").unwrap().is_none());
+    }
+
+    #[test]
+    fn test_is_indexed() {
+        let index = create_test_index();
+
+        assert!(!index.is_indexed("hash123").unwrap());
+
+        let doc = FtsDocument {
+            page_id: Uuid::new_v4(),
+            url: "https://example.com/test".to_string(),
+            title: "Test".to_string(),
+            content: "Content".to_string(),
+        };
+
+        index.index_document(&doc, "hash123").unwrap();
+        assert!(index.is_indexed("hash123").unwrap());
+    }
+
+    #[test]
+    fn test_stats() {
+        let index = create_test_index();
+
+        let stats = index.get_stats().unwrap();
+        assert_eq!(stats.document_count, 0);
+
+        let doc = FtsDocument {
+            page_id: Uuid::new_v4(),
+            url: "https://example.com/test".to_string(),
+            title: "Test".to_string(),
+            content: "Some content".to_string(),
+        };
+
+        index.index_document(&doc, "hash").unwrap();
+
+        let stats = index.get_stats().unwrap();
+        assert_eq!(stats.document_count, 1);
+        assert!(stats.total_content_length > 0);
+    }
+
+    #[test]
+    fn test_prepare_fts_query() {
+        assert_eq!(prepare_fts_query("hello world"), "\"hello\" OR \"world\"");
+        assert_eq!(prepare_fts_query("rust"), "\"rust\"");
+        assert_eq!(prepare_fts_query("  "), "");
+        assert_eq!(prepare_fts_query("hello-world"), "\"hello-world\"");
+    }
+}

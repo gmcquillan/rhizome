@@ -2,6 +2,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use rhizome::config::Config;
 use rhizome::crawler::{CrawlEngine, CrawlOptions, DomainScope};
+use rhizome::indexer::{IndexEngine, SearchMode};
 use tracing::{info, Level};
 use tracing_subscriber::FmtSubscriber;
 
@@ -47,10 +48,14 @@ enum Commands {
         ignore_noindex: bool,
     },
 
-    /// Process crawled pages into searchable index (not yet implemented)
-    Index,
+    /// Process crawled pages into searchable index
+    Index {
+        /// Enable verbose output
+        #[arg(short, long)]
+        verbose: bool,
+    },
 
-    /// Query the index (not yet implemented)
+    /// Query the index
     Search {
         /// Search query
         query: String,
@@ -58,6 +63,14 @@ enum Commands {
         /// Number of results to return
         #[arg(short, long, default_value = "10")]
         limit: usize,
+
+        /// Search mode: hybrid, semantic, or keyword
+        #[arg(short, long, value_enum, default_value = "hybrid")]
+        mode: SearchModeArg,
+
+        /// Enable verbose output
+        #[arg(short, long)]
+        verbose: bool,
     },
 
     /// Run MCP server for AI assistant integration (not yet implemented)
@@ -83,6 +96,26 @@ impl From<ScopeArg> for DomainScope {
             ScopeArg::SameHost => DomainScope::SameHost,
             ScopeArg::SameDomain => DomainScope::SameDomain,
             ScopeArg::Any => DomainScope::Any,
+        }
+    }
+}
+
+#[derive(Clone, ValueEnum)]
+enum SearchModeArg {
+    /// Combine vector and keyword search (recommended)
+    Hybrid,
+    /// Vector similarity search only
+    Semantic,
+    /// BM25 keyword search only
+    Keyword,
+}
+
+impl From<SearchModeArg> for SearchMode {
+    fn from(arg: SearchModeArg) -> Self {
+        match arg {
+            SearchModeArg::Hybrid => SearchMode::Hybrid,
+            SearchModeArg::Semantic => SearchMode::Semantic,
+            SearchModeArg::Keyword => SearchMode::Keyword,
         }
     }
 }
@@ -149,14 +182,101 @@ async fn main() -> Result<()> {
             println!("Storage size:  {}", stats.human_readable_size());
         }
 
-        Commands::Index => {
-            println!("Index command not yet implemented (Phase 2)");
+        Commands::Index { verbose } => {
+            // Setup logging
+            let level = if verbose { Level::DEBUG } else { Level::INFO };
+            let subscriber = FmtSubscriber::builder()
+                .with_max_level(level)
+                .with_target(false)
+                .finish();
+            tracing::subscriber::set_global_default(subscriber)?;
+
+            let config = Config::load()?;
+            let data_dir = Config::data_dir();
+            let crawl_db_path = Config::crawl_db_path();
+            let index_db_path = Config::index_db_path();
+            let raw_storage_path = Config::raw_storage_dir();
+
+            info!("Data directory: {}", data_dir.display());
+            info!("Ollama URL: {}", config.index.ollama_url);
+            info!("Qdrant URL: {}", config.index.qdrant_url);
+
+            // Check crawl database exists
+            if !crawl_db_path.exists() {
+                println!("No crawl database found. Run 'rhizome crawl' first.");
+                return Ok(());
+            }
+
+            println!("Connecting to Ollama and Qdrant...");
+
+            let engine = IndexEngine::new(
+                config.index,
+                &index_db_path,
+                &raw_storage_path,
+            )
+            .await?;
+
+            println!("Starting indexing...\n");
+
+            let stats = engine.index_all(&crawl_db_path).await?;
+
+            println!("\n=== Indexing Complete ===");
+            println!("Pages indexed:   {}", stats.pages_indexed);
+            println!("Chunks created:  {}", stats.chunks_created);
+            println!("FTS documents:   {}", stats.fts_documents);
+            println!("Vector points:   {}", stats.vector_points);
         }
 
-        Commands::Search { query, limit } => {
-            println!("Search command not yet implemented (Phase 2)");
-            println!("Query: {}", query);
-            println!("Limit: {}", limit);
+        Commands::Search { query, limit, mode, verbose } => {
+            // Setup logging
+            let level = if verbose { Level::DEBUG } else { Level::WARN };
+            let subscriber = FmtSubscriber::builder()
+                .with_max_level(level)
+                .with_target(false)
+                .finish();
+            tracing::subscriber::set_global_default(subscriber)?;
+
+            let config = Config::load()?;
+            let index_db_path = Config::index_db_path();
+            let raw_storage_path = Config::raw_storage_dir();
+
+            // Check index database exists
+            if !index_db_path.exists() {
+                println!("No index database found. Run 'rhizome index' first.");
+                return Ok(());
+            }
+
+            let engine = IndexEngine::new(
+                config.index,
+                &index_db_path,
+                &raw_storage_path,
+            )
+            .await?;
+
+            let search_mode: SearchMode = mode.into();
+            let results = engine.search(&query, limit, search_mode).await?;
+
+            if results.is_empty() {
+                println!("No results found for: {}", query);
+                return Ok(());
+            }
+
+            println!("Search results for: {}\n", query);
+
+            for (i, result) in results.iter().enumerate() {
+                println!("{}. {}", i + 1, result.title);
+                println!("   URL: {}", result.url);
+                println!("   Score: {:.4}", result.score);
+                if let (Some(vr), Some(kr)) = (result.vector_rank, result.keyword_rank) {
+                    println!("   Ranks: vector={}, keyword={}", vr, kr);
+                } else if let Some(vr) = result.vector_rank {
+                    println!("   Vector rank: {}", vr);
+                } else if let Some(kr) = result.keyword_rank {
+                    println!("   Keyword rank: {}", kr);
+                }
+                println!("   {}", result.snippet);
+                println!();
+            }
         }
 
         Commands::Serve => {

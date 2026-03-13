@@ -1,0 +1,241 @@
+use crate::config::IndexConfig;
+use crate::crawler::ContentStorage;
+use crate::indexer::chunker::Chunker;
+use crate::indexer::fts::{FtsDocument, FtsIndex};
+use crate::indexer::ollama::OllamaClient;
+use crate::indexer::qdrant::{IndexedChunk, QdrantClient};
+use crate::indexer::search::{HybridSearchResult, HybridSearcher, SearchMode};
+use crate::indexer::text_extractor::TextExtractor;
+use anyhow::{anyhow, Result};
+use rusqlite::Connection;
+use std::path::Path;
+use tracing::{debug, info, warn};
+use uuid::Uuid;
+
+pub struct IndexEngine {
+    #[allow(dead_code)]
+    config: IndexConfig,
+    ollama: OllamaClient,
+    qdrant: QdrantClient,
+    fts: FtsIndex,
+    storage: ContentStorage,
+    text_extractor: TextExtractor,
+    chunker: Chunker,
+}
+
+#[derive(Debug, Clone)]
+pub struct IndexStats {
+    pub pages_indexed: usize,
+    pub chunks_created: usize,
+    pub fts_documents: usize,
+    pub vector_points: u64,
+}
+
+impl IndexEngine {
+    pub async fn new(
+        config: IndexConfig,
+        index_db_path: &Path,
+        raw_storage_path: &Path,
+    ) -> Result<Self> {
+        // Initialize Ollama client
+        let ollama = OllamaClient::new(&config.ollama_url, &config.embedding_model);
+
+        // Check Ollama health
+        if !ollama.check_health().await? {
+            return Err(anyhow!(
+                "Cannot connect to Ollama at {}. Is it running?",
+                config.ollama_url
+            ));
+        }
+
+        // Check if model is available
+        if !ollama.check_model_available().await? {
+            return Err(anyhow!(
+                "Model '{}' not found in Ollama. Run: ollama pull {}",
+                config.embedding_model,
+                config.embedding_model
+            ));
+        }
+
+        // Initialize Qdrant client
+        let qdrant = QdrantClient::new(&config.qdrant_url).await?;
+
+        // Check Qdrant health
+        if !qdrant.check_health().await? {
+            return Err(anyhow!(
+                "Cannot connect to Qdrant at {}. Is it running?",
+                config.qdrant_url
+            ));
+        }
+
+        // Ensure collection exists
+        qdrant.ensure_collection().await?;
+
+        // Initialize FTS index
+        if let Some(parent) = index_db_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(index_db_path)?;
+        let fts = FtsIndex::new(conn)?;
+
+        // Initialize content storage (read-only for indexer)
+        let storage = ContentStorage::new(raw_storage_path)?;
+
+        Ok(Self {
+            config,
+            ollama,
+            qdrant,
+            fts,
+            storage,
+            text_extractor: TextExtractor::new(),
+            chunker: Chunker::default(),
+        })
+    }
+
+    pub async fn index_all(&self, crawl_db_path: &Path) -> Result<IndexStats> {
+        let crawl_conn = Connection::open(crawl_db_path)?;
+
+        // Get all completed URLs with their content hashes
+        let mut stmt = crawl_conn.prepare(
+            "SELECT url, content_hash FROM urls WHERE status = 'completed' AND content_hash IS NOT NULL",
+        )?;
+
+        let urls: Vec<(String, String)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .filter_map(|r| r.ok())
+            .collect();
+
+        info!("Found {} completed pages to index", urls.len());
+
+        let mut stats = IndexStats {
+            pages_indexed: 0,
+            chunks_created: 0,
+            fts_documents: 0,
+            vector_points: 0,
+        };
+
+        for (url, content_hash) in urls {
+            match self.index_page(&url, &content_hash).await {
+                Ok(page_stats) => {
+                    stats.pages_indexed += 1;
+                    stats.chunks_created += page_stats.chunks;
+                    stats.fts_documents += 1;
+                    info!(
+                        "Indexed: {} ({} chunks)",
+                        url, page_stats.chunks
+                    );
+                }
+                Err(e) => {
+                    warn!("Failed to index {}: {}", url, e);
+                }
+            }
+        }
+
+        // Get final vector count
+        stats.vector_points = self.qdrant.get_stats().await?.points_count;
+
+        Ok(stats)
+    }
+
+    async fn index_page(&self, url: &str, content_hash: &str) -> Result<PageIndexStats> {
+        // Check if already indexed
+        if self.fts.is_indexed(content_hash)? {
+            debug!("Already indexed: {}", url);
+            return Ok(PageIndexStats { chunks: 0 });
+        }
+
+        // Read raw HTML
+        let html = self.storage.read(content_hash)?;
+
+        // Extract text content
+        let extracted = self.text_extractor.extract(&html);
+
+        if extracted.content.is_empty() {
+            debug!("No content extracted from {}", url);
+            return Ok(PageIndexStats { chunks: 0 });
+        }
+
+        let page_id = Uuid::new_v4();
+
+        // Index in FTS
+        let fts_doc = FtsDocument {
+            page_id,
+            url: url.to_string(),
+            title: extracted.title.clone(),
+            content: extracted.content.clone(),
+        };
+        self.fts.index_document(&fts_doc, content_hash)?;
+
+        // Chunk content for vector embedding
+        let chunks = self.chunker.chunk(&extracted.content);
+
+        if chunks.is_empty() {
+            return Ok(PageIndexStats { chunks: 0 });
+        }
+
+        // Create indexed chunks
+        let indexed_chunks: Vec<IndexedChunk> = chunks
+            .iter()
+            .map(|chunk| IndexedChunk {
+                id: format!("{}_{}", page_id, chunk.index),
+                url: url.to_string(),
+                title: extracted.title.clone(),
+                chunk_text: chunk.text.clone(),
+                chunk_index: chunk.index,
+                page_id,
+            })
+            .collect();
+
+        // Generate embeddings
+        let texts: Vec<String> = chunks.iter().map(|c| c.text.clone()).collect();
+        let embeddings = self.ollama.embed_documents_batch(&texts).await?;
+
+        // Store in Qdrant
+        self.qdrant.upsert_chunks(&indexed_chunks, &embeddings).await?;
+
+        Ok(PageIndexStats {
+            chunks: chunks.len(),
+        })
+    }
+
+    pub async fn search(
+        &self,
+        query: &str,
+        limit: usize,
+        mode: SearchMode,
+    ) -> Result<Vec<HybridSearchResult>> {
+        let searcher = HybridSearcher::new(&self.ollama, &self.qdrant, &self.fts);
+        searcher.search(query, limit, mode).await
+    }
+
+    pub fn get_fts_stats(&self) -> Result<crate::indexer::fts::FtsStats> {
+        self.fts.get_stats()
+    }
+
+    pub async fn get_vector_stats(&self) -> Result<crate::indexer::qdrant::CollectionStats> {
+        self.qdrant.get_stats().await
+    }
+}
+
+#[derive(Debug)]
+struct PageIndexStats {
+    chunks: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_index_stats() {
+        let stats = IndexStats {
+            pages_indexed: 10,
+            chunks_created: 50,
+            fts_documents: 10,
+            vector_points: 50,
+        };
+
+        assert_eq!(stats.pages_indexed, 10);
+        assert_eq!(stats.chunks_created, 50);
+    }
+}

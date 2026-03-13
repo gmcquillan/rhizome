@@ -1,0 +1,15 @@
+pub mod chunker;
+pub mod engine;
+pub mod fts;
+pub mod ollama;
+pub mod qdrant;
+pub mod search;
+pub mod text_extractor;
+
+pub use chunker::Chunker;
+pub use engine::{IndexEngine, IndexStats};
+pub use fts::{FtsDocument, FtsIndex, FtsSearchResult, FtsStats};
+pub use ollama::OllamaClient;
+pub use qdrant::{CollectionStats, IndexedChunk, QdrantClient, SearchResult};
+pub use search::{HybridSearchResult, HybridSearcher, SearchMode};
+pub use text_extractor::{ExtractedContent, TextExtractor};
