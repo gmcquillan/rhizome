@@ -1,0 +1,382 @@
+use anyhow::Result;
+use chrono::{DateTime, Utc};
+use rusqlite::{params, Connection};
+use sha2::{Digest, Sha256};
+use std::sync::{Arc, Mutex};
+use url::Url;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UrlStatus {
+    Pending,
+    InProgress,
+    Completed,
+    Failed,
+}
+
+impl UrlStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::InProgress => "in_progress",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "pending" => Self::Pending,
+            "in_progress" => Self::InProgress,
+            "completed" => Self::Completed,
+            "failed" => Self::Failed,
+            _ => Self::Pending,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct UrlState {
+    pub id: i64,
+    pub url: String,
+    pub url_hash: String,
+    pub domain: String,
+    pub status: UrlStatus,
+    pub depth: u32,
+    pub priority: i32,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub last_crawled_at: Option<DateTime<Utc>>,
+    pub content_hash: Option<String>,
+    pub http_status: Option<u16>,
+    pub error_message: Option<String>,
+    pub retry_count: u32,
+}
+
+pub struct Frontier {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl Frontier {
+    pub fn new(conn: Connection) -> Self {
+        Self {
+            conn: Arc::new(Mutex::new(conn)),
+        }
+    }
+
+    pub fn add_url(&self, url: &str, depth: u32) -> Result<bool> {
+        let parsed = Url::parse(url)?;
+        let normalized = normalize_url(&parsed);
+        let url_hash = hash_url(&normalized);
+        let domain = parsed.host_str().unwrap_or("").to_string();
+
+        // Priority: prefer shorter URLs and lower depth (breadth-first)
+        let priority = -(depth as i32 * 1000 + normalized.len() as i32);
+
+        let conn = self.conn.lock().unwrap();
+        let result = conn.execute(
+            "INSERT OR IGNORE INTO urls (url, url_hash, domain, depth, priority) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![normalized, url_hash, domain, depth, priority],
+        )?;
+
+        Ok(result > 0)
+    }
+
+    pub fn add_urls(&self, urls: &[String], depth: u32) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let mut count = 0;
+
+        for url in urls {
+            if let Ok(parsed) = Url::parse(url) {
+                let normalized = normalize_url(&parsed);
+                let url_hash = hash_url(&normalized);
+                let domain = parsed.host_str().unwrap_or("").to_string();
+                let priority = -(depth as i32 * 1000 + normalized.len() as i32);
+
+                if conn.execute(
+                    "INSERT OR IGNORE INTO urls (url, url_hash, domain, depth, priority) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![normalized, url_hash, domain, depth, priority],
+                ).is_ok() {
+                    count += 1;
+                }
+            }
+        }
+
+        Ok(count)
+    }
+
+    pub fn get_next_url(&self) -> Result<Option<UrlState>> {
+        let conn = self.conn.lock().unwrap();
+
+        // Get highest priority pending URL
+        let mut stmt = conn.prepare(
+            "SELECT id, url, url_hash, domain, status, depth, priority,
+                    created_at, updated_at, last_crawled_at, content_hash,
+                    http_status, error_message, retry_count
+             FROM urls
+             WHERE status = 'pending'
+             ORDER BY priority DESC, id ASC
+             LIMIT 1"
+        )?;
+
+        let result = stmt.query_row([], |row| {
+            Ok(UrlState {
+                id: row.get(0)?,
+                url: row.get(1)?,
+                url_hash: row.get(2)?,
+                domain: row.get(3)?,
+                status: UrlStatus::from_str(&row.get::<_, String>(4)?),
+                depth: row.get(5)?,
+                priority: row.get(6)?,
+                created_at: parse_datetime(&row.get::<_, String>(7)?),
+                updated_at: parse_datetime(&row.get::<_, String>(8)?),
+                last_crawled_at: row.get::<_, Option<String>>(9)?.map(|s| parse_datetime(&s)),
+                content_hash: row.get(10)?,
+                http_status: row.get::<_, Option<i32>>(11)?.map(|v| v as u16),
+                error_message: row.get(12)?,
+                retry_count: row.get(13)?,
+            })
+        });
+
+        match result {
+            Ok(state) => Ok(Some(state)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn mark_in_progress(&self, id: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE urls SET status = 'in_progress', updated_at = datetime('now') WHERE id = ?1",
+            [id],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_completed(&self, id: i64, content_hash: &str, http_status: u16) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE urls SET status = 'completed', updated_at = datetime('now'),
+             last_crawled_at = datetime('now'), content_hash = ?1, http_status = ?2,
+             error_message = NULL
+             WHERE id = ?3",
+            params![content_hash, http_status as i32, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_failed(&self, id: i64, error: &str, http_status: Option<u16>) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE urls SET status = 'failed', updated_at = datetime('now'),
+             error_message = ?1, http_status = ?2, retry_count = retry_count + 1
+             WHERE id = ?3",
+            params![error, http_status.map(|s| s as i32), id],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_pending_for_retry(&self, id: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE urls SET status = 'pending', updated_at = datetime('now') WHERE id = ?1",
+            [id],
+        )?;
+        Ok(())
+    }
+
+    pub fn url_exists(&self, url: &str) -> Result<bool> {
+        if let Ok(parsed) = Url::parse(url) {
+            let normalized = normalize_url(&parsed);
+            let url_hash = hash_url(&normalized);
+
+            let conn = self.conn.lock().unwrap();
+            let count: i32 = conn.query_row(
+                "SELECT COUNT(*) FROM urls WHERE url_hash = ?1",
+                [&url_hash],
+                |row| row.get(0),
+            )?;
+
+            Ok(count > 0)
+        } else {
+            Ok(false)
+        }
+    }
+
+    pub fn get_stats(&self) -> Result<FrontierStats> {
+        let conn = self.conn.lock().unwrap();
+
+        let pending: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM urls WHERE status = 'pending'",
+            [],
+            |row| row.get(0),
+        )?;
+
+        let in_progress: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM urls WHERE status = 'in_progress'",
+            [],
+            |row| row.get(0),
+        )?;
+
+        let completed: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM urls WHERE status = 'completed'",
+            [],
+            |row| row.get(0),
+        )?;
+
+        let failed: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM urls WHERE status = 'failed'",
+            [],
+            |row| row.get(0),
+        )?;
+
+        Ok(FrontierStats {
+            pending: pending as usize,
+            in_progress: in_progress as usize,
+            completed: completed as usize,
+            failed: failed as usize,
+        })
+    }
+
+    pub fn reset_in_progress(&self) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let count = conn.execute(
+            "UPDATE urls SET status = 'pending' WHERE status = 'in_progress'",
+            [],
+        )?;
+        Ok(count)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FrontierStats {
+    pub pending: usize,
+    pub in_progress: usize,
+    pub completed: usize,
+    pub failed: usize,
+}
+
+impl FrontierStats {
+    pub fn total(&self) -> usize {
+        self.pending + self.in_progress + self.completed + self.failed
+    }
+}
+
+fn normalize_url(url: &Url) -> String {
+    let mut normalized = url.clone();
+
+    // Remove default ports
+    if let Some(port) = normalized.port() {
+        if (normalized.scheme() == "http" && port == 80)
+            || (normalized.scheme() == "https" && port == 443)
+        {
+            normalized.set_port(None).ok();
+        }
+    }
+
+    // Remove fragment
+    normalized.set_fragment(None);
+
+    // Remove trailing slash for non-root paths
+    let path = normalized.path().to_string();
+    if path.len() > 1 && path.ends_with('/') {
+        normalized.set_path(&path[..path.len() - 1]);
+    }
+
+    // Sort query parameters for consistency
+    let mut pairs: Vec<(String, String)> = normalized
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    pairs.sort();
+
+    if pairs.is_empty() {
+        normalized.set_query(None);
+    } else {
+        let sorted_query: String = pairs
+            .iter()
+            .map(|(k, v)| {
+                if v.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{}={}", k, v)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("&");
+        normalized.set_query(Some(&sorted_query));
+    }
+
+    normalized.to_string()
+}
+
+fn hash_url(url: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(url.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn parse_datetime(s: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(s)
+        .map(|dt| dt.with_timezone(&Utc))
+        .unwrap_or_else(|_| {
+            // Try SQLite datetime format
+            chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S")
+                .map(|dt| DateTime::<Utc>::from_naive_utc_and_offset(dt, Utc))
+                .unwrap_or_else(|_| Utc::now())
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::init_crawl_db;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_normalize_url() {
+        let url = Url::parse("https://example.com:443/path/?b=2&a=1#fragment").unwrap();
+        let normalized = normalize_url(&url);
+        assert_eq!(normalized, "https://example.com/path?a=1&b=2");
+    }
+
+    #[test]
+    fn test_frontier_operations() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("test.db");
+        let conn = init_crawl_db(&db_path).unwrap();
+        let frontier = Frontier::new(conn);
+
+        // Add URL
+        assert!(frontier.add_url("https://example.com/page", 0).unwrap());
+
+        // Duplicate should return false
+        assert!(!frontier.add_url("https://example.com/page", 0).unwrap());
+
+        // Get next URL
+        let url_state = frontier.get_next_url().unwrap().unwrap();
+        assert_eq!(url_state.url, "https://example.com/page");
+        assert_eq!(url_state.status, UrlStatus::Pending);
+
+        // Mark in progress
+        frontier.mark_in_progress(url_state.id).unwrap();
+
+        // Get stats
+        let stats = frontier.get_stats().unwrap();
+        assert_eq!(stats.in_progress, 1);
+        assert_eq!(stats.pending, 0);
+    }
+
+    #[test]
+    fn test_url_exists() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("test.db");
+        let conn = init_crawl_db(&db_path).unwrap();
+        let frontier = Frontier::new(conn);
+
+        frontier.add_url("https://example.com/page", 0).unwrap();
+
+        assert!(frontier.url_exists("https://example.com/page").unwrap());
+        assert!(!frontier.url_exists("https://example.com/other").unwrap());
+    }
+}
