@@ -3,6 +3,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use rhizome::config::Config;
 use rhizome::crawler::{CrawlEngine, CrawlOptions, DomainScope};
 use rhizome::indexer::{IndexEngine, SearchMode};
+use rhizome::mcp::McpServer;
 use tracing::{info, Level};
 use tracing_subscriber::FmtSubscriber;
 
@@ -73,8 +74,12 @@ enum Commands {
         verbose: bool,
     },
 
-    /// Run MCP server for AI assistant integration (not yet implemented)
-    Serve,
+    /// Run MCP server for AI assistant integration
+    Serve {
+        /// Enable verbose output (logged to stderr)
+        #[arg(short, long)]
+        verbose: bool,
+    },
 
     /// Show crawl statistics
     Stats,
@@ -279,8 +284,23 @@ async fn main() -> Result<()> {
             }
         }
 
-        Commands::Serve => {
-            println!("Serve command not yet implemented (Phase 3)");
+        Commands::Serve { verbose } => {
+            // Setup logging to stderr (stdout is used for MCP protocol)
+            let level = if verbose { Level::DEBUG } else { Level::WARN };
+            let subscriber = FmtSubscriber::builder()
+                .with_max_level(level)
+                .with_target(false)
+                .with_writer(std::io::stderr)
+                .finish();
+            tracing::subscriber::set_global_default(subscriber)?;
+
+            let config = Config::load()?;
+
+            info!("Starting MCP server...");
+            info!("Data directory: {}", Config::data_dir().display());
+
+            let mut server = McpServer::new(config.index).await?;
+            server.run().await?;
         }
 
         Commands::Stats => {
