@@ -23,6 +23,8 @@ pub struct CrawlerConfig {
     pub timeout_secs: u64,
     #[serde(default = "default_max_retries")]
     pub max_retries: u32,
+    #[serde(default = "default_max_concurrent")]
+    pub max_concurrent: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -61,6 +63,10 @@ fn default_max_retries() -> u32 {
     3
 }
 
+fn default_max_concurrent() -> usize {
+    4
+}
+
 fn default_ollama_url() -> String {
     "http://localhost:11434".to_string()
 }
@@ -70,7 +76,7 @@ fn default_embedding_model() -> String {
 }
 
 fn default_qdrant_url() -> String {
-    "http://localhost:6333".to_string()
+    "http://localhost:6334".to_string()
 }
 
 fn default_transport() -> String {
@@ -95,6 +101,7 @@ impl Default for CrawlerConfig {
             max_depth: default_max_depth(),
             timeout_secs: default_timeout_secs(),
             max_retries: default_max_retries(),
+            max_concurrent: default_max_concurrent(),
         }
     }
 }
@@ -119,12 +126,73 @@ impl Default for ServerConfig {
 
 impl Config {
     pub fn load() -> anyhow::Result<Self> {
+        // Load from file (or defaults), then overlay environment variables.
+        // Precedence: env vars > config file > defaults.
         let config_path = Self::config_path();
-        if config_path.exists() {
+        let mut config = if config_path.exists() {
             let content = std::fs::read_to_string(&config_path)?;
-            Ok(toml::from_str(&content)?)
+            toml::from_str(&content)?
         } else {
-            Ok(Self::default())
+            Self::default()
+        };
+
+        config.apply_env_overrides();
+        Ok(config)
+    }
+
+    /// Apply environment variable overrides.
+    ///
+    /// Env var mapping:
+    ///   RHIZOME_USER_AGENT       -> crawler.user_agent
+    ///   RHIZOME_RATE_LIMIT       -> crawler.rate_limit
+    ///   RHIZOME_MAX_DEPTH        -> crawler.max_depth
+    ///   RHIZOME_TIMEOUT_SECS     -> crawler.timeout_secs
+    ///   RHIZOME_MAX_RETRIES      -> crawler.max_retries
+    ///   RHIZOME_OLLAMA_URL       -> index.ollama_url
+    ///   RHIZOME_EMBEDDING_MODEL  -> index.embedding_model
+    ///   RHIZOME_QDRANT_URL       -> index.qdrant_url
+    ///   RHIZOME_TRANSPORT        -> server.transport
+    ///   RHIZOME_DATA_DIR         -> overrides data directory
+    fn apply_env_overrides(&mut self) {
+        if let Ok(v) = std::env::var("RHIZOME_USER_AGENT") {
+            self.crawler.user_agent = v;
+        }
+        if let Ok(v) = std::env::var("RHIZOME_RATE_LIMIT") {
+            if let Ok(n) = v.parse() {
+                self.crawler.rate_limit = n;
+            }
+        }
+        if let Ok(v) = std::env::var("RHIZOME_MAX_DEPTH") {
+            if let Ok(n) = v.parse() {
+                self.crawler.max_depth = n;
+            }
+        }
+        if let Ok(v) = std::env::var("RHIZOME_TIMEOUT_SECS") {
+            if let Ok(n) = v.parse() {
+                self.crawler.timeout_secs = n;
+            }
+        }
+        if let Ok(v) = std::env::var("RHIZOME_MAX_RETRIES") {
+            if let Ok(n) = v.parse() {
+                self.crawler.max_retries = n;
+            }
+        }
+        if let Ok(v) = std::env::var("RHIZOME_MAX_CONCURRENT") {
+            if let Ok(n) = v.parse() {
+                self.crawler.max_concurrent = n;
+            }
+        }
+        if let Ok(v) = std::env::var("RHIZOME_OLLAMA_URL") {
+            self.index.ollama_url = v;
+        }
+        if let Ok(v) = std::env::var("RHIZOME_EMBEDDING_MODEL") {
+            self.index.embedding_model = v;
+        }
+        if let Ok(v) = std::env::var("RHIZOME_QDRANT_URL") {
+            self.index.qdrant_url = v;
+        }
+        if let Ok(v) = std::env::var("RHIZOME_TRANSPORT") {
+            self.server.transport = v;
         }
     }
 
@@ -136,6 +204,9 @@ impl Config {
     }
 
     pub fn data_dir() -> PathBuf {
+        if let Ok(v) = std::env::var("RHIZOME_DATA_DIR") {
+            return PathBuf::from(v);
+        }
         dirs::data_local_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("rhizome")

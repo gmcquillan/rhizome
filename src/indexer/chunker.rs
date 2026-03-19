@@ -12,6 +12,19 @@ pub struct Chunker {
     chars_per_token: f64,
 }
 
+/// Snap a byte offset to a valid char boundary in `text`, searching forward.
+/// Returns `text.len()` if the offset is at or past the end.
+fn snap_to_char_boundary(text: &str, byte_offset: usize) -> usize {
+    if byte_offset >= text.len() {
+        return text.len();
+    }
+    let mut pos = byte_offset;
+    while pos < text.len() && !text.is_char_boundary(pos) {
+        pos += 1;
+    }
+    pos
+}
+
 impl Chunker {
     pub fn new(target_tokens: usize, overlap_tokens: usize) -> Self {
         Self {
@@ -66,7 +79,7 @@ impl Chunker {
     }
 
     fn find_chunk_end(&self, text: &str, start: usize, target_chars: usize) -> usize {
-        let max_end = (start + target_chars).min(text.len());
+        let max_end = snap_to_char_boundary(text, (start + target_chars).min(text.len()));
 
         // If we're at the end, just return it
         if max_end >= text.len() {
@@ -74,7 +87,7 @@ impl Chunker {
         }
 
         // Look for a good breaking point (sentence end, paragraph, or word boundary)
-        let search_start = if max_end > 100 { max_end - 100 } else { start };
+        let search_start = snap_to_char_boundary(text, if max_end > 100 { max_end - 100 } else { start });
         let search_text = &text[search_start..max_end];
 
         // Try to find sentence boundary (. ! ?)
@@ -103,12 +116,13 @@ impl Chunker {
     }
 
     fn find_good_start(&self, text: &str, approx_start: usize) -> usize {
+        let approx_start = snap_to_char_boundary(text, approx_start);
         if approx_start >= text.len() {
             return text.len();
         }
 
         // Try to start at a sentence or word boundary
-        let search_end = (approx_start + 50).min(text.len());
+        let search_end = snap_to_char_boundary(text, (approx_start + 50).min(text.len()));
         let search_text = &text[approx_start..search_end];
 
         // Look for start of sentence (after . ! ? or newline)

@@ -225,8 +225,14 @@ fn truncate_snippet(text: &str, max_len: usize) -> String {
         return text.to_string();
     }
 
+    // Find a valid char boundary at or before max_len
+    let mut end = max_len;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+
     // Try to break at word boundary
-    let truncated = &text[..max_len];
+    let truncated = &text[..end];
     if let Some(pos) = truncated.rfind(char::is_whitespace) {
         format!("{}...", &truncated[..pos])
     } else {

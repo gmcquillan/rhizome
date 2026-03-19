@@ -94,21 +94,56 @@ impl CrawlEngine {
             info!("Reset {} URLs from previous interrupted crawl", reset);
         }
 
-        info!("Starting crawl with rate limit: {} req/s", self.config.rate_limit);
+        let max_concurrent = self.config.max_concurrent.max(1);
+        info!(
+            "Starting crawl with rate limit: {} req/s, concurrency: {}",
+            self.config.rate_limit, max_concurrent
+        );
 
-        while self.running.load(Ordering::SeqCst) {
-            match self.frontier.get_next_url()? {
-                Some(url_state) => {
-                    self.frontier.mark_in_progress(url_state.id)?;
+        let mut active_tasks = futures::stream::FuturesUnordered::new();
 
-                    if let Err(e) = self.crawl_url(&url_state.url, url_state.id, url_state.depth).await {
-                        warn!("Failed to crawl {}: {}", url_state.url, e);
+        loop {
+            if !self.running.load(Ordering::SeqCst) {
+                break;
+            }
+
+            // Fill worker slots from frontier
+            while active_tasks.len() < max_concurrent {
+                match self.frontier.get_next_url()? {
+                    Some(url_state) => {
+                        self.frontier.mark_in_progress(url_state.id)?;
+                        let url = url_state.url.clone();
+                        let id = url_state.id;
+                        let depth = url_state.depth;
+
+                        active_tasks.push(async move {
+                            let result = self.crawl_url(&url, id, depth).await;
+                            (url, result)
+                        });
                     }
+                    None => break,
                 }
-                None => {
-                    debug!("No more URLs in frontier");
-                    break;
+            }
+
+            if active_tasks.is_empty() {
+                debug!("No more URLs in frontier and no active workers");
+                break;
+            }
+
+            // Wait for at least one task to complete
+            use futures::StreamExt;
+            if let Some((url, result)) = active_tasks.next().await {
+                if let Err(e) = result {
+                    warn!("Failed to crawl {}: {}", url, e);
                 }
+            }
+        }
+
+        // Wait for remaining tasks
+        use futures::StreamExt;
+        while let Some((url, result)) = active_tasks.next().await {
+            if let Err(e) = result {
+                warn!("Failed to crawl {}: {}", url, e);
             }
         }
 

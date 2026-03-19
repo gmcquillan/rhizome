@@ -6,6 +6,8 @@ use tracing::{debug, warn};
 const EMBEDDING_DIMENSION: usize = 768;
 const SEARCH_DOCUMENT_PREFIX: &str = "search_document: ";
 const SEARCH_QUERY_PREFIX: &str = "search_query: ";
+/// Maximum number of texts to embed in a single Ollama API call.
+const EMBED_BATCH_SIZE: usize = 16;
 
 #[derive(Debug, Serialize)]
 struct EmbeddingRequest {
@@ -79,39 +81,99 @@ impl OllamaClient {
         Ok(result.embedding)
     }
 
+    /// Embed a batch of texts in a single API call to Ollama.
+    async fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        let prefixed: Vec<String> = texts
+            .iter()
+            .map(|t| format!("{}{}", SEARCH_DOCUMENT_PREFIX, t))
+            .collect();
+
+        let url = format!("{}/api/embed", self.base_url);
+        let body = serde_json::json!({
+            "model": self.model,
+            "input": prefixed,
+        });
+
+        let response = self.client.post(&url).json(&body).send().await?;
+
+        if !response.status().is_success() {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            return Err(anyhow!("Ollama embed batch failed ({}): {}", status, text));
+        }
+
+        let result: serde_json::Value = response.json().await?;
+
+        let embeddings = result
+            .get("embeddings")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| anyhow!("Missing 'embeddings' in Ollama response"))?;
+
+        let mut vecs = Vec::with_capacity(embeddings.len());
+        for emb in embeddings {
+            let floats: Vec<f32> = emb
+                .as_array()
+                .ok_or_else(|| anyhow!("Invalid embedding format"))?
+                .iter()
+                .map(|v| v.as_f64().unwrap_or(0.0) as f32)
+                .collect();
+            vecs.push(floats);
+        }
+
+        if vecs.len() != texts.len() {
+            return Err(anyhow!(
+                "Embedding count mismatch: got {} for {} inputs",
+                vecs.len(),
+                texts.len()
+            ));
+        }
+
+        Ok(vecs)
+    }
+
     pub async fn embed_documents_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
-        let mut embeddings = Vec::with_capacity(texts.len());
+        let mut all_embeddings = Vec::with_capacity(texts.len());
+        let total_batches = (texts.len() + EMBED_BATCH_SIZE - 1) / EMBED_BATCH_SIZE;
 
-        for (i, text) in texts.iter().enumerate() {
-            debug!("Embedding document {}/{}", i + 1, texts.len());
+        for (batch_idx, batch) in texts.chunks(EMBED_BATCH_SIZE).enumerate() {
+            debug!(
+                "Embedding batch {}/{} ({} texts)",
+                batch_idx + 1,
+                total_batches,
+                batch.len()
+            );
 
-            // Retry logic with exponential backoff
+            let batch_vec: Vec<String> = batch.to_vec();
             let mut retries = 0;
             let max_retries = 3;
 
             loop {
-                match self.embed_document(text).await {
-                    Ok(embedding) => {
-                        embeddings.push(embedding);
+                match self.embed_batch(&batch_vec).await {
+                    Ok(embeddings) => {
+                        all_embeddings.extend(embeddings);
                         break;
                     }
                     Err(e) => {
                         retries += 1;
                         if retries >= max_retries {
                             return Err(anyhow!(
-                                "Failed to embed document after {} retries: {}",
+                                "Embedding batch {} failed after {} retries: {}",
+                                batch_idx,
                                 max_retries,
                                 e
                             ));
                         }
-                        warn!("Embedding failed, retry {}/{}: {}", retries, max_retries, e);
+                        warn!(
+                            "Embedding batch {} failed (retry {}/{}): {}",
+                            batch_idx, retries, max_retries, e
+                        );
                         tokio::time::sleep(Duration::from_secs(2_u64.pow(retries))).await;
                     }
                 }
             }
         }
 
-        Ok(embeddings)
+        Ok(all_embeddings)
     }
 
     pub async fn check_health(&self) -> Result<bool> {

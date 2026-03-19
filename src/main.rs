@@ -47,6 +47,10 @@ enum Commands {
         /// Don't respect noindex meta tags
         #[arg(long)]
         ignore_noindex: bool,
+
+        /// Maximum concurrent requests
+        #[arg(short = 'j', long, default_value = "4")]
+        concurrency: usize,
     },
 
     /// Process crawled pages into searchable index
@@ -83,6 +87,33 @@ enum Commands {
 
     /// Show crawl statistics
     Stats,
+
+    /// List indexed URLs
+    List {
+        /// Show detailed information
+        #[arg(short, long)]
+        verbose: bool,
+    },
+
+    /// Remove a URL from the index
+    Delete {
+        /// URL to remove
+        url: String,
+    },
+
+    /// Crawl and index a URL in one step
+    Sync {
+        /// URL to crawl and index
+        url: String,
+
+        /// Maximum crawl depth
+        #[arg(short, long, default_value = "2")]
+        depth: u32,
+
+        /// Enable verbose output
+        #[arg(short, long)]
+        verbose: bool,
+    },
 }
 
 #[derive(Clone, ValueEnum)]
@@ -138,6 +169,7 @@ async fn main() -> Result<()> {
             user_agent,
             verbose,
             ignore_noindex,
+            concurrency,
         } => {
             // Setup logging
             let level = if verbose { Level::DEBUG } else { Level::INFO };
@@ -156,6 +188,7 @@ async fn main() -> Result<()> {
             if let Some(ua) = user_agent {
                 config.crawler.user_agent = ua;
             }
+            config.crawler.max_concurrent = concurrency;
 
             let options = CrawlOptions {
                 max_depth: depth,
@@ -345,6 +378,122 @@ async fn main() -> Result<()> {
             println!("  User-Agent:  {}", config.crawler.user_agent);
             println!("  Rate Limit:  {} req/s", config.crawler.rate_limit);
             println!("  Max Depth:   {}", config.crawler.max_depth);
+        }
+
+        Commands::List { verbose } => {
+            let index_db_path = Config::index_db_path();
+            if !index_db_path.exists() {
+                println!("No index database found. Run 'rhizome index' first.");
+                return Ok(());
+            }
+
+            let conn = rusqlite::Connection::open(&index_db_path)?;
+            let mut stmt = conn.prepare(
+                "SELECT url, title, length(content), updated_at FROM pages ORDER BY updated_at DESC"
+            )?;
+
+            let rows: Vec<(String, String, i64, String)> = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
+                .filter_map(|r| r.ok())
+                .collect();
+
+            if rows.is_empty() {
+                println!("No pages indexed.");
+                return Ok(());
+            }
+
+            println!("Indexed pages ({}):\n", rows.len());
+            for (url, title, content_len, updated_at) in &rows {
+                if verbose {
+                    println!("  {}", url);
+                    println!("    Title: {}", title);
+                    println!("    Content: {} bytes", content_len);
+                    println!("    Updated: {}", updated_at);
+                    println!();
+                } else {
+                    println!("  {}", url);
+                }
+            }
+
+            if !verbose {
+                println!("\nUse --verbose for details.");
+            }
+        }
+
+        Commands::Delete { url } => {
+            let config = Config::load()?;
+            let index_db_path = Config::index_db_path();
+
+            if !index_db_path.exists() {
+                println!("No index database found.");
+                return Ok(());
+            }
+
+            let raw_storage_path = Config::raw_storage_dir();
+
+            let engine = IndexEngine::new(config.index, &index_db_path, &raw_storage_path).await?;
+
+            let fts_deleted = engine.delete_url(&url)?;
+            engine.delete_url_vectors(&url).await?;
+
+            if fts_deleted {
+                println!("Deleted: {}", url);
+            } else {
+                println!("URL not found in index: {}", url);
+            }
+        }
+
+        Commands::Sync { url, depth, verbose } => {
+            let level = if verbose { Level::DEBUG } else { Level::INFO };
+            let subscriber = FmtSubscriber::builder()
+                .with_max_level(level)
+                .with_target(false)
+                .finish();
+            tracing::subscriber::set_global_default(subscriber)?;
+
+            let mut config = Config::load()?;
+            config.crawler.max_depth = depth;
+
+            let urls = vec![url.clone()];
+            let data_dir = Config::data_dir();
+
+            // Phase 1: Crawl
+            info!("Crawling {}...", url);
+            let options = CrawlOptions {
+                max_depth: depth,
+                domain_scope: DomainScope::SameDomain,
+                respect_noindex: true,
+            };
+
+            let crawl_engine = CrawlEngine::new(config.crawler, options, &urls, &data_dir)?;
+            crawl_engine.add_seeds(&urls).await?;
+
+            ctrlc::set_handler(move || {
+                println!("\nStopping...");
+                std::process::exit(0);
+            })?;
+
+            let crawl_stats = crawl_engine.run().await?;
+            println!("Crawled {} pages.", crawl_stats.pages_crawled);
+
+            // Phase 2: Index
+            info!("Indexing...");
+            let index_db_path = Config::index_db_path();
+            let crawl_db_path = Config::crawl_db_path();
+            let raw_storage_path = Config::raw_storage_dir();
+
+            let index_engine = IndexEngine::new(
+                config.index,
+                &index_db_path,
+                &raw_storage_path,
+            ).await?;
+
+            let index_stats = index_engine.index_all(&crawl_db_path).await?;
+
+            println!("\n=== Sync Complete ===");
+            println!("Pages crawled:  {}", crawl_stats.pages_crawled);
+            println!("Pages indexed:  {}", index_stats.pages_indexed);
+            println!("Chunks created: {}", index_stats.chunks_created);
         }
     }
 

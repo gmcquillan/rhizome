@@ -138,10 +138,18 @@ impl IndexEngine {
     }
 
     async fn index_page(&self, url: &str, content_hash: &str) -> Result<PageIndexStats> {
-        // Check if already indexed
+        // Check if already indexed with same content
         if self.fts.is_indexed(content_hash)? {
-            debug!("Already indexed: {}", url);
+            debug!("Already indexed (unchanged): {}", url);
             return Ok(PageIndexStats { chunks: 0 });
+        }
+
+        // Clean up old data for this URL before re-indexing
+        if let Err(e) = self.qdrant.delete_by_url(url).await {
+            warn!("Failed to delete old Qdrant chunks for {}: {}", url, e);
+        }
+        if let Err(e) = self.fts.delete_document(url) {
+            warn!("Failed to delete old FTS document for {}: {}", url, e);
         }
 
         // Read raw HTML
@@ -177,7 +185,7 @@ impl IndexEngine {
         let indexed_chunks: Vec<IndexedChunk> = chunks
             .iter()
             .map(|chunk| IndexedChunk {
-                id: format!("{}_{}", page_id, chunk.index),
+                id: Uuid::new_v4().to_string(),
                 url: url.to_string(),
                 title: extracted.title.clone(),
                 chunk_text: chunk.text.clone(),
@@ -210,6 +218,16 @@ impl IndexEngine {
 
     pub fn get_fts_stats(&self) -> Result<crate::indexer::fts::FtsStats> {
         self.fts.get_stats()
+    }
+
+    /// Delete a URL from the FTS index.
+    pub fn delete_url(&self, url: &str) -> Result<bool> {
+        self.fts.delete_document(url)
+    }
+
+    /// Delete a URL's vector chunks from Qdrant.
+    pub async fn delete_url_vectors(&self, url: &str) -> Result<()> {
+        self.qdrant.delete_by_url(url).await
     }
 
     pub async fn get_vector_stats(&self) -> Result<crate::indexer::qdrant::CollectionStats> {

@@ -202,33 +202,51 @@ impl FtsIndex {
     }
 }
 
+/// Prepare a search query for FTS5.
+///
+/// Rules:
+/// - Quoted phrases are preserved as-is for exact match: "web framework" → "web framework"
+/// - Unquoted terms are individually quoted and AND-joined (FTS5 implicit AND):
+///   python web → "python" "web"
+/// - Special characters are stripped from individual terms (not phrases)
+/// - Terms are split on `.`, `-`, `_` for sub-terms (e.g. "node.js" → "node" "js")
+/// - Empty terms after cleaning are skipped
 fn prepare_fts_query(query: &str) -> String {
-    // Split query into terms and wrap each in quotes for exact matching
-    // This handles special characters and provides more predictable results
-    let terms: Vec<String> = query
-        .split_whitespace()
-        .filter(|t| !t.is_empty())
-        .map(|term| {
-            // Remove any existing quotes and special FTS characters
+    let mut parts: Vec<String> = Vec::new();
+    let mut chars = query.chars().peekable();
+
+    while let Some(&ch) = chars.peek() {
+        if ch == '"' {
+            // Extract quoted phrase
+            chars.next(); // consume opening quote
+            let phrase: String = chars.by_ref().take_while(|&c| c != '"').collect();
+            let trimmed = phrase.trim();
+            if !trimmed.is_empty() {
+                parts.push(format!("\"{}\"", trimmed));
+            }
+        } else if ch.is_whitespace() {
+            chars.next(); // skip whitespace
+        } else {
+            // Extract unquoted term
+            let term: String = chars
+                .by_ref()
+                .take_while(|c| !c.is_whitespace() && *c != '"')
+                .collect();
             let clean: String = term
                 .chars()
-                .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
+                .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_' || *c == '.')
                 .collect();
-            if clean.is_empty() {
-                String::new()
-            } else {
-                format!("\"{}\"", clean)
+            // Split on delimiters for sub-terms
+            for part in clean.split(|c: char| c == '.' || c == '-' || c == '_') {
+                let part = part.trim();
+                if !part.is_empty() {
+                    parts.push(format!("\"{}\"", part));
+                }
             }
-        })
-        .filter(|t| !t.is_empty())
-        .collect();
-
-    if terms.is_empty() {
-        return String::new();
+        }
     }
 
-    // Join with OR for broader matching
-    terms.join(" OR ")
+    parts.join(" ")
 }
 
 #[derive(Debug, Clone)]
@@ -374,10 +392,38 @@ mod tests {
     }
 
     #[test]
-    fn test_prepare_fts_query() {
-        assert_eq!(prepare_fts_query("hello world"), "\"hello\" OR \"world\"");
-        assert_eq!(prepare_fts_query("rust"), "\"rust\"");
-        assert_eq!(prepare_fts_query("  "), "");
-        assert_eq!(prepare_fts_query("hello-world"), "\"hello-world\"");
+    fn test_prepare_fts_query_and_default() {
+        let result = prepare_fts_query("python web framework");
+        assert_eq!(result, "\"python\" \"web\" \"framework\"");
+    }
+
+    #[test]
+    fn test_prepare_fts_query_phrase() {
+        let result = prepare_fts_query("\"web framework\"");
+        assert_eq!(result, "\"web framework\"");
+    }
+
+    #[test]
+    fn test_prepare_fts_query_single_term() {
+        let result = prepare_fts_query("rust");
+        assert_eq!(result, "\"rust\"");
+    }
+
+    #[test]
+    fn test_prepare_fts_query_empty() {
+        let result = prepare_fts_query("");
+        assert_eq!(result, "");
+    }
+
+    #[test]
+    fn test_prepare_fts_query_special_chars() {
+        let result = prepare_fts_query("C++ node.js");
+        assert_eq!(result, "\"C\" \"node\" \"js\"");
+    }
+
+    #[test]
+    fn test_prepare_fts_query_mixed_phrase_and_terms() {
+        let result = prepare_fts_query("\"database proxy\" postgres");
+        assert_eq!(result, "\"database proxy\" \"postgres\"");
     }
 }

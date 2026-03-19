@@ -9,45 +9,82 @@ use crate::mcp::protocol::*;
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
-use tracing::{debug, error, info};
+use std::time::Duration;
+use tokio::time::timeout;
+use tracing::{debug, error, info, warn};
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const SERVER_NAME: &str = "rhizome";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// How long to wait between engine initialization attempts.
+const ENGINE_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Maximum time to wait for a search operation.
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub struct McpServer {
     engine: Option<IndexEngine>,
     config: IndexConfig,
     initialized: bool,
+    last_engine_attempt: Option<std::time::Instant>,
 }
 
 impl McpServer {
     pub async fn new(config: IndexConfig) -> Result<Self> {
-        // Try to initialize the index engine
+        let mut server = Self {
+            engine: None,
+            config,
+            initialized: false,
+            last_engine_attempt: None,
+        };
+
+        // Try to initialize engine, but don't fail if backends are down
+        server.try_init_engine().await;
+        Ok(server)
+    }
+
+    /// Attempt to initialize the search engine.
+    /// Returns true if engine is available, false otherwise.
+    async fn try_init_engine(&mut self) -> bool {
+        if self.engine.is_some() {
+            return true;
+        }
+
+        // Rate-limit initialization attempts
+        if let Some(last) = self.last_engine_attempt {
+            if last.elapsed() < ENGINE_RETRY_INTERVAL {
+                return false;
+            }
+        }
+
+        self.last_engine_attempt = Some(std::time::Instant::now());
+
         let index_db_path = Config::index_db_path();
         let raw_storage_path = Config::raw_storage_dir();
 
-        let engine = if index_db_path.exists() {
-            match IndexEngine::new(config.clone(), &index_db_path, &raw_storage_path).await {
-                Ok(engine) => {
-                    info!("Index engine initialized successfully");
-                    Some(engine)
-                }
-                Err(e) => {
-                    error!("Failed to initialize index engine: {}", e);
-                    None
-                }
-            }
-        } else {
-            info!("No index database found at {:?}", index_db_path);
-            None
-        };
+        if !index_db_path.exists() {
+            debug!("No index database found, engine not available");
+            return false;
+        }
 
-        Ok(Self {
-            engine,
-            config,
-            initialized: false,
-        })
+        match IndexEngine::new(self.config.clone(), &index_db_path, &raw_storage_path).await {
+            Ok(engine) => {
+                info!("Search engine initialized successfully");
+                self.engine = Some(engine);
+                true
+            }
+            Err(e) => {
+                warn!("Failed to initialize search engine (will retry): {}", e);
+                false
+            }
+        }
+    }
+
+    /// Get the engine, attempting initialization if needed.
+    async fn get_engine(&mut self) -> Option<&IndexEngine> {
+        self.try_init_engine().await;
+        self.engine.as_ref()
     }
 
     /// Run the MCP server, reading from stdin and writing to stdout
@@ -203,7 +240,7 @@ impl McpServer {
         Ok(serde_json::to_value(result)?)
     }
 
-    async fn handle_tools_call(&self, params: Option<Value>) -> Result<Value> {
+    async fn handle_tools_call(&mut self, params: Option<Value>) -> Result<Value> {
         let call_params: ToolCallParams = params
             .map(|p| serde_json::from_value(p))
             .transpose()?
@@ -227,11 +264,13 @@ impl McpServer {
         }
     }
 
-    async fn tool_search(&self, args: Option<Value>) -> Result<Vec<ToolContent>> {
-        let engine = self
-            .engine
-            .as_ref()
-            .ok_or_else(|| anyhow!("Search index not available. Run 'rhizome index' first."))?;
+    async fn tool_search(&mut self, args: Option<Value>) -> Result<Vec<ToolContent>> {
+        let engine = match self.get_engine().await {
+            Some(e) => e,
+            None => return Err(anyhow!(
+                "Search index not available. Ensure Qdrant and Ollama are running, then try again."
+            )),
+        };
 
         let args = args.unwrap_or(json!({}));
 
@@ -243,7 +282,7 @@ impl McpServer {
         let limit = args
             .get("limit")
             .and_then(|v| v.as_u64())
-            .map(|v| v as usize)
+            .map(|v| (v as usize).min(100))
             .unwrap_or(10);
 
         let mode_str = args
@@ -259,7 +298,13 @@ impl McpServer {
 
         info!("Searching for: '{}' (mode: {:?}, limit: {})", query, mode, limit);
 
-        let results = engine.search(query, limit, mode).await?;
+        let results = timeout(
+            SEARCH_TIMEOUT,
+            engine.search(query, limit, mode),
+        )
+        .await
+        .map_err(|_| anyhow!("Search timed out after {} seconds", SEARCH_TIMEOUT.as_secs()))?
+        ?;
 
         if results.is_empty() {
             return Ok(vec![ToolContent::text(format!(
@@ -285,11 +330,13 @@ impl McpServer {
         Ok(vec![ToolContent::text(output)])
     }
 
-    async fn tool_get_stats(&self) -> Result<Vec<ToolContent>> {
-        let engine = self
-            .engine
-            .as_ref()
-            .ok_or_else(|| anyhow!("Search index not available. Run 'rhizome index' first."))?;
+    async fn tool_get_stats(&mut self) -> Result<Vec<ToolContent>> {
+        let engine = match self.get_engine().await {
+            Some(e) => e,
+            None => return Err(anyhow!(
+                "Search index not available. Ensure Qdrant and Ollama are running, then try again."
+            )),
+        };
 
         let fts_stats = engine.get_fts_stats()?;
         let vector_stats = engine.get_vector_stats().await?;
