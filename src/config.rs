@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
     pub crawler: CrawlerConfig,
@@ -81,16 +81,6 @@ fn default_qdrant_url() -> String {
 
 fn default_transport() -> String {
     "stdio".to_string()
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            crawler: CrawlerConfig::default(),
-            index: IndexConfig::default(),
-            server: ServerConfig::default(),
-        }
-    }
 }
 
 impl Default for CrawlerConfig {

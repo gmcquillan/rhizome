@@ -8,7 +8,10 @@ pub enum HttpError {
     #[error("Request failed: {0}")]
     RequestFailed(#[from] reqwest::Error),
     #[error("Rate limited (status {status})")]
-    RateLimited { status: u16, retry_after: Option<u64> },
+    RateLimited {
+        status: u16,
+        retry_after: Option<u64>,
+    },
     #[error("Server error (status {0})")]
     ServerError(u16),
     #[error("Client error (status {0})")]
@@ -88,7 +91,11 @@ impl HttpClient {
         }
     }
 
-    async fn handle_response(&self, original_url: &str, response: Response) -> Result<FetchResult, HttpError> {
+    async fn handle_response(
+        &self,
+        original_url: &str,
+        response: Response,
+    ) -> Result<FetchResult, HttpError> {
         let final_url = response.url().to_string();
         let status = response.status();
         let status_code = status.as_u16();

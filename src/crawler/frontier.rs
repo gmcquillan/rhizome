@@ -2,6 +2,7 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection};
 use sha2::{Digest, Sha256};
+use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use url::Url;
 
@@ -22,15 +23,19 @@ impl UrlStatus {
             Self::Failed => "failed",
         }
     }
+}
 
-    pub fn from_str(s: &str) -> Self {
-        match s {
+impl FromStr for UrlStatus {
+    type Err = std::convert::Infallible;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        Ok(match s {
             "pending" => Self::Pending,
             "in_progress" => Self::InProgress,
             "completed" => Self::Completed,
             "failed" => Self::Failed,
             _ => Self::Pending,
-        }
+        })
     }
 }
 
@@ -115,7 +120,7 @@ impl Frontier {
              FROM urls
              WHERE status = 'pending'
              ORDER BY priority DESC, id ASC
-             LIMIT 1"
+             LIMIT 1",
         )?;
 
         let result = stmt.query_row([], |row| {
@@ -124,7 +129,7 @@ impl Frontier {
                 url: row.get(1)?,
                 url_hash: row.get(2)?,
                 domain: row.get(3)?,
-                status: UrlStatus::from_str(&row.get::<_, String>(4)?),
+                status: row.get::<_, String>(4)?.parse().unwrap(),
                 depth: row.get(5)?,
                 priority: row.get(6)?,
                 created_at: parse_datetime(&row.get::<_, String>(7)?),

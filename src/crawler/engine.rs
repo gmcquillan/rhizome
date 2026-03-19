@@ -132,10 +132,8 @@ impl CrawlEngine {
 
             // Wait for at least one task to complete
             use futures::StreamExt;
-            if let Some((url, result)) = active_tasks.next().await {
-                if let Err(e) = result {
-                    warn!("Failed to crawl {}: {}", url, e);
-                }
+            if let Some((url, Err(e))) = active_tasks.next().await {
+                warn!("Failed to crawl {}: {}", url, e);
             }
         }
 
@@ -177,7 +175,8 @@ impl CrawlEngine {
         // Check robots.txt
         if !self.check_robots_allowed(&parsed).await? {
             info!("Blocked by robots.txt: {}", url);
-            self.frontier.mark_failed(id, "Blocked by robots.txt", None)?;
+            self.frontier
+                .mark_failed(id, "Blocked by robots.txt", None)?;
             return Ok(());
         }
 
@@ -206,15 +205,22 @@ impl CrawlEngine {
                 }
 
                 // Check for noindex directive
-                if self.options.respect_noindex && self.link_extractor.has_noindex(&fetch_result.body) {
+                if self.options.respect_noindex
+                    && self.link_extractor.has_noindex(&fetch_result.body)
+                {
                     info!("Respecting noindex directive: {}", url);
-                    self.frontier.mark_failed(id, "noindex directive", Some(fetch_result.status))?;
+                    self.frontier.mark_failed(
+                        id,
+                        "noindex directive",
+                        Some(fetch_result.status),
+                    )?;
                     return Ok(());
                 }
 
                 // Store content
                 let content_hash = self.storage.store(&fetch_result.body)?;
-                self.frontier.mark_completed(id, &content_hash, fetch_result.status)?;
+                self.frontier
+                    .mark_completed(id, &content_hash, fetch_result.status)?;
                 self.pages_crawled.fetch_add(1, Ordering::SeqCst);
 
                 info!(
@@ -226,7 +232,9 @@ impl CrawlEngine {
 
                 // Extract and queue links if within depth limit
                 if depth < self.options.max_depth {
-                    let links = self.link_extractor.extract_links(&fetch_result.body, &fetch_result.final_url);
+                    let links = self
+                        .link_extractor
+                        .extract_links(&fetch_result.body, &fetch_result.final_url);
                     let new_urls: Vec<String> = links
                         .into_iter()
                         .filter(|link| !self.frontier.url_exists(link).unwrap_or(true))
@@ -234,11 +242,19 @@ impl CrawlEngine {
 
                     if !new_urls.is_empty() {
                         let added = self.frontier.add_urls(&new_urls, depth + 1)?;
-                        debug!("Added {} new URLs from {} (depth {})", added, url, depth + 1);
+                        debug!(
+                            "Added {} new URLs from {} (depth {})",
+                            added,
+                            url,
+                            depth + 1
+                        );
                     }
                 }
             }
-            Err(HttpError::RateLimited { status, retry_after }) => {
+            Err(HttpError::RateLimited {
+                status,
+                retry_after,
+            }) => {
                 warn!("Rate limited on {}: status {}", url, status);
                 self.rate_limiter.record_error(domain, true, retry_after);
 
@@ -246,7 +262,11 @@ impl CrawlEngine {
                 if self.should_retry(id) {
                     self.frontier.mark_pending_for_retry(id)?;
                 } else {
-                    self.frontier.mark_failed(id, &format!("Rate limited: {}", status), Some(status))?;
+                    self.frontier.mark_failed(
+                        id,
+                        &format!("Rate limited: {}", status),
+                        Some(status),
+                    )?;
                 }
             }
             Err(HttpError::ServerError(status)) => {
@@ -256,13 +276,21 @@ impl CrawlEngine {
                 if self.should_retry(id) {
                     self.frontier.mark_pending_for_retry(id)?;
                 } else {
-                    self.frontier.mark_failed(id, &format!("Server error: {}", status), Some(status))?;
+                    self.frontier.mark_failed(
+                        id,
+                        &format!("Server error: {}", status),
+                        Some(status),
+                    )?;
                 }
             }
             Err(HttpError::ClientError(status)) => {
                 // Client errors (404, 403, etc.) - don't retry
                 debug!("Client error on {}: {}", url, status);
-                self.frontier.mark_failed(id, &format!("Client error: {}", status), Some(status))?;
+                self.frontier.mark_failed(
+                    id,
+                    &format!("Client error: {}", status),
+                    Some(status),
+                )?;
             }
             Err(e) => {
                 error!("Error fetching {}: {}", url, e);

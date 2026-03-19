@@ -128,11 +128,9 @@ impl LinkExtractor {
         // Skip common non-content extensions
         let path = resolved.path().to_lowercase();
         let skip_extensions = [
-            ".jpg", ".jpeg", ".png", ".gif", ".svg", ".webp", ".ico",
-            ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
-            ".zip", ".tar", ".gz", ".rar", ".7z",
-            ".mp3", ".mp4", ".avi", ".mov", ".wmv", ".flv",
-            ".css", ".js", ".json", ".xml", ".rss", ".atom",
+            ".jpg", ".jpeg", ".png", ".gif", ".svg", ".webp", ".ico", ".pdf", ".doc", ".docx",
+            ".xls", ".xlsx", ".ppt", ".pptx", ".zip", ".tar", ".gz", ".rar", ".7z", ".mp3", ".mp4",
+            ".avi", ".mov", ".wmv", ".flv", ".css", ".js", ".json", ".xml", ".rss", ".atom",
             ".woff", ".woff2", ".ttf", ".eot",
         ];
 
@@ -184,10 +182,8 @@ mod tests {
             "</body></html>"
         );
 
-        let extractor = LinkExtractor::new(
-            DomainScope::SameHost,
-            &["https://example.com/".to_string()],
-        );
+        let extractor =
+            LinkExtractor::new(DomainScope::SameHost, &["https://example.com/".to_string()]);
 
         let links = extractor.extract_links(html, "https://example.com/start");
 
@@ -217,10 +213,8 @@ mod tests {
         assert!(!links.iter().any(|l| l.contains("other.com")));
 
         // Same host - should not include subdomain
-        let extractor = LinkExtractor::new(
-            DomainScope::SameHost,
-            &["https://example.com/".to_string()],
-        );
+        let extractor =
+            LinkExtractor::new(DomainScope::SameHost, &["https://example.com/".to_string()]);
         let links = extractor.extract_links(html, "https://example.com/");
         assert!(!links.iter().any(|l| l.contains("blog.example.com")));
         assert!(links.iter().any(|l| l.contains("example.com/page")));

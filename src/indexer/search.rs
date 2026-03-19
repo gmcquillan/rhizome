@@ -45,7 +45,11 @@ pub struct HybridSearcher<'a> {
 
 impl<'a> HybridSearcher<'a> {
     pub fn new(ollama: &'a OllamaClient, qdrant: &'a QdrantClient, fts: &'a FtsIndex) -> Self {
-        Self { ollama, qdrant, fts }
+        Self {
+            ollama,
+            qdrant,
+            fts,
+        }
     }
 
     pub async fn search(
@@ -66,10 +70,10 @@ impl<'a> HybridSearcher<'a> {
         let fetch_limit = (limit * 5).max(50);
 
         // Run both searches in parallel
-        let (vector_results, keyword_results) = tokio::join!(
-            self.semantic_search_raw(query, fetch_limit),
-            async { self.keyword_search_raw(query, fetch_limit) }
-        );
+        let (vector_results, keyword_results) =
+            tokio::join!(self.semantic_search_raw(query, fetch_limit), async {
+                self.keyword_search_raw(query, fetch_limit)
+            });
 
         let vector_results = vector_results?;
         let keyword_results = keyword_results?;
@@ -247,9 +251,18 @@ mod tests {
     #[test]
     fn test_search_mode_parsing() {
         assert_eq!("hybrid".parse::<SearchMode>().unwrap(), SearchMode::Hybrid);
-        assert_eq!("semantic".parse::<SearchMode>().unwrap(), SearchMode::Semantic);
-        assert_eq!("vector".parse::<SearchMode>().unwrap(), SearchMode::Semantic);
-        assert_eq!("keyword".parse::<SearchMode>().unwrap(), SearchMode::Keyword);
+        assert_eq!(
+            "semantic".parse::<SearchMode>().unwrap(),
+            SearchMode::Semantic
+        );
+        assert_eq!(
+            "vector".parse::<SearchMode>().unwrap(),
+            SearchMode::Semantic
+        );
+        assert_eq!(
+            "keyword".parse::<SearchMode>().unwrap(),
+            SearchMode::Keyword
+        );
         assert_eq!("bm25".parse::<SearchMode>().unwrap(), SearchMode::Keyword);
         assert!("invalid".parse::<SearchMode>().is_err());
     }

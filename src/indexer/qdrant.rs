@@ -144,9 +144,7 @@ impl QdrantClient {
         let filter = Filter::must([Condition::matches("url", url.to_string())]);
 
         self.client
-            .delete_points(
-                DeletePointsBuilder::new(COLLECTION_NAME).points(filter),
-            )
+            .delete_points(DeletePointsBuilder::new(COLLECTION_NAME).points(filter))
             .await?;
 
         Ok(())
@@ -154,7 +152,7 @@ impl QdrantClient {
 
     /// Delete all points with URLs containing the given domain.
     pub async fn delete_by_domain(&self, domain: &str) -> Result<()> {
-        use qdrant_client::qdrant::{ScrollPointsBuilder, PointId};
+        use qdrant_client::qdrant::{PointId, ScrollPointsBuilder};
 
         let mut offset: Option<PointId> = None;
         let mut ids_to_delete: Vec<PointId> = Vec::new();
@@ -191,10 +189,7 @@ impl QdrantClient {
 
         if !ids_to_delete.is_empty() {
             self.client
-                .delete_points(
-                    DeletePointsBuilder::new(COLLECTION_NAME)
-                        .points(ids_to_delete),
-                )
+                .delete_points(DeletePointsBuilder::new(COLLECTION_NAME).points(ids_to_delete))
                 .await?;
         }
 
@@ -212,7 +207,10 @@ impl QdrantClient {
         let info = self.client.collection_info(COLLECTION_NAME).await?;
 
         Ok(CollectionStats {
-            points_count: info.result.map(|r| r.points_count.unwrap_or(0)).unwrap_or(0),
+            points_count: info
+                .result
+                .map(|r| r.points_count.unwrap_or(0))
+                .unwrap_or(0),
         })
     }
 
@@ -238,10 +236,7 @@ fn get_string_payload(
         .unwrap_or_default()
 }
 
-fn get_int_payload(
-    payload: &HashMap<String, qdrant_client::qdrant::Value>,
-    key: &str,
-) -> i64 {
+fn get_int_payload(payload: &HashMap<String, qdrant_client::qdrant::Value>, key: &str) -> i64 {
     payload
         .get(key)
         .and_then(|v| v.kind.as_ref())

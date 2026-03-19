@@ -142,9 +142,7 @@ impl McpServer {
             return None;
         }
 
-        let result = self
-            .handle_request(&request.method, request.params)
-            .await;
+        let result = self.handle_request(&request.method, request.params).await;
 
         Some(match result {
             Ok(value) => JsonRpcResponse::success(request.id, value),
@@ -178,7 +176,7 @@ impl McpServer {
 
     fn handle_initialize(&mut self, params: Option<Value>) -> Result<Value> {
         let _params: InitializeParams = params
-            .map(|p| serde_json::from_value(p))
+            .map(serde_json::from_value)
             .transpose()?
             .ok_or_else(|| anyhow!("Missing initialize params"))?;
 
@@ -187,7 +185,9 @@ impl McpServer {
         let result = InitializeResult {
             protocol_version: PROTOCOL_VERSION.to_string(),
             capabilities: ServerCapabilities {
-                tools: Some(ToolsCapability { list_changed: false }),
+                tools: Some(ToolsCapability {
+                    list_changed: false,
+                }),
             },
             server_info: ServerInfo {
                 name: SERVER_NAME.to_string(),
@@ -242,7 +242,7 @@ impl McpServer {
 
     async fn handle_tools_call(&mut self, params: Option<Value>) -> Result<Value> {
         let call_params: ToolCallParams = params
-            .map(|p| serde_json::from_value(p))
+            .map(serde_json::from_value)
             .transpose()?
             .ok_or_else(|| anyhow!("Missing tool call params"))?;
 
@@ -267,9 +267,11 @@ impl McpServer {
     async fn tool_search(&mut self, args: Option<Value>) -> Result<Vec<ToolContent>> {
         let engine = match self.get_engine().await {
             Some(e) => e,
-            None => return Err(anyhow!(
+            None => {
+                return Err(anyhow!(
                 "Search index not available. Ensure Qdrant and Ollama are running, then try again."
-            )),
+            ))
+            }
         };
 
         let args = args.unwrap_or(json!({}));
@@ -296,15 +298,19 @@ impl McpServer {
             _ => SearchMode::Hybrid,
         };
 
-        info!("Searching for: '{}' (mode: {:?}, limit: {})", query, mode, limit);
+        info!(
+            "Searching for: '{}' (mode: {:?}, limit: {})",
+            query, mode, limit
+        );
 
-        let results = timeout(
-            SEARCH_TIMEOUT,
-            engine.search(query, limit, mode),
-        )
-        .await
-        .map_err(|_| anyhow!("Search timed out after {} seconds", SEARCH_TIMEOUT.as_secs()))?
-        ?;
+        let results = timeout(SEARCH_TIMEOUT, engine.search(query, limit, mode))
+            .await
+            .map_err(|_| {
+                anyhow!(
+                    "Search timed out after {} seconds",
+                    SEARCH_TIMEOUT.as_secs()
+                )
+            })??;
 
         if results.is_empty() {
             return Ok(vec![ToolContent::text(format!(
@@ -333,9 +339,11 @@ impl McpServer {
     async fn tool_get_stats(&mut self) -> Result<Vec<ToolContent>> {
         let engine = match self.get_engine().await {
             Some(e) => e,
-            None => return Err(anyhow!(
+            None => {
+                return Err(anyhow!(
                 "Search index not available. Ensure Qdrant and Ollama are running, then try again."
-            )),
+            ))
+            }
         };
 
         let fts_stats = engine.get_fts_stats()?;

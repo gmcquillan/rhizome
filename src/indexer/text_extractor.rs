@@ -10,8 +10,15 @@ pub struct ExtractedContent {
 
 /// Tags that should have a double newline (paragraph break) after them
 const BLOCK_TAGS: &[&str] = &[
-    "p", "div", "section", "article", "blockquote", "figure",
-    "figcaption", "details", "summary",
+    "p",
+    "div",
+    "section",
+    "article",
+    "blockquote",
+    "figure",
+    "figcaption",
+    "details",
+    "summary",
 ];
 
 /// Tags that should have a single newline after them
@@ -134,7 +141,7 @@ impl TextExtractor {
         }
 
         // Fall back to body content, excluding boilerplate
-        if let Some(body_selector) = Selector::parse("body").ok() {
+        if let Ok(body_selector) = Selector::parse("body") {
             if let Some(body) = document.select(&body_selector).next() {
                 return self.extract_text_from_element(body);
             }
@@ -264,7 +271,8 @@ mod tests {
 
     #[test]
     fn test_extract_description() {
-        let html = r#"<html><head><meta name="description" content="Page description"></head></html>"#;
+        let html =
+            r#"<html><head><meta name="description" content="Page description"></head></html>"#;
         let extractor = TextExtractor::new();
         let content = extractor.extract(html);
         assert_eq!(content.description, Some("Page description".to_string()));
@@ -322,8 +330,13 @@ mod tests {
         let html = "<html><body><article><p>First paragraph.</p><p>Second paragraph.</p></article></body></html>";
         let extractor = TextExtractor::new();
         let result = extractor.extract(html);
-        assert!(result.content.contains("First paragraph.\n\nSecond paragraph."),
-            "Expected paragraph break, got: {}", result.content);
+        assert!(
+            result
+                .content
+                .contains("First paragraph.\n\nSecond paragraph."),
+            "Expected paragraph break, got: {}",
+            result.content
+        );
     }
 
     #[test]
@@ -331,8 +344,11 @@ mod tests {
         let html = "<html><body><article><ul><li>Item one</li><li>Item two</li><li>Item three</li></ul></article></body></html>";
         let extractor = TextExtractor::new();
         let result = extractor.extract(html);
-        assert!(result.content.contains("Item one\n"),
-            "Expected list items on separate lines, got: {}", result.content);
+        assert!(
+            result.content.contains("Item one\n"),
+            "Expected list items on separate lines, got: {}",
+            result.content
+        );
     }
 
     #[test]
@@ -340,8 +356,11 @@ mod tests {
         let html = "<html><body><article><h2>Section Title</h2><p>Content here.</p></article></body></html>";
         let extractor = TextExtractor::new();
         let result = extractor.extract(html);
-        assert!(result.content.contains("Section Title\n"),
-            "Expected newline after heading, got: {}", result.content);
+        assert!(
+            result.content.contains("Section Title\n"),
+            "Expected newline after heading, got: {}",
+            result.content
+        );
     }
 
     #[test]
@@ -349,8 +368,11 @@ mod tests {
         let html = "<html><body><article><pre><code>fn main() {\n    println!(\"hello\");\n}</code></pre></article></body></html>";
         let extractor = TextExtractor::new();
         let result = extractor.extract(html);
-        assert!(result.content.contains("fn main()"),
-            "Expected code preserved, got: {}", result.content);
+        assert!(
+            result.content.contains("fn main()"),
+            "Expected code preserved, got: {}",
+            result.content
+        );
     }
 
     #[test]
@@ -358,7 +380,10 @@ mod tests {
         let html = "<html><body><article><p>Line one<br>Line two<br/>Line three</p></article></body></html>";
         let extractor = TextExtractor::new();
         let result = extractor.extract(html);
-        assert!(result.content.contains("Line one\nLine two\nLine three"),
-            "Expected br as newlines, got: {}", result.content);
+        assert!(
+            result.content.contains("Line one\nLine two\nLine three"),
+            "Expected br as newlines, got: {}",
+            result.content
+        );
     }
 }

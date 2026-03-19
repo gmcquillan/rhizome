@@ -267,12 +267,7 @@ async fn main() -> Result<()> {
 
             println!("Connecting to Ollama and Qdrant...");
 
-            let engine = IndexEngine::new(
-                config.index,
-                &index_db_path,
-                &raw_storage_path,
-            )
-            .await?;
+            let engine = IndexEngine::new(config.index, &index_db_path, &raw_storage_path).await?;
 
             println!("Starting indexing...\n");
 
@@ -285,7 +280,12 @@ async fn main() -> Result<()> {
             println!("Vector points:   {}", stats.vector_points);
         }
 
-        Commands::Search { query, limit, mode, verbose } => {
+        Commands::Search {
+            query,
+            limit,
+            mode,
+            verbose,
+        } => {
             // Setup logging
             let level = if verbose { Level::DEBUG } else { Level::WARN };
             let subscriber = FmtSubscriber::builder()
@@ -304,12 +304,7 @@ async fn main() -> Result<()> {
                 return Ok(());
             }
 
-            let engine = IndexEngine::new(
-                config.index,
-                &index_db_path,
-                &raw_storage_path,
-            )
-            .await?;
+            let engine = IndexEngine::new(config.index, &index_db_path, &raw_storage_path).await?;
 
             let search_mode: SearchMode = mode.into();
             let results = engine.search(&query, limit, search_mode).await?;
@@ -413,7 +408,9 @@ async fn main() -> Result<()> {
             )?;
 
             let rows: Vec<(String, String, i64, String)> = stmt
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
+                .query_map([], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })?
                 .filter_map(|r| r.ok())
                 .collect();
 
@@ -480,7 +477,9 @@ async fn main() -> Result<()> {
                     }
 
                     // Clear Qdrant collection
-                    if let Ok(qdrant) = rhizome::indexer::QdrantClient::new(&config.index.qdrant_url).await {
+                    if let Ok(qdrant) =
+                        rhizome::indexer::QdrantClient::new(&config.index.qdrant_url).await
+                    {
                         if qdrant.check_health().await.unwrap_or(false) {
                             if let Err(e) = qdrant.delete_all_points().await {
                                 println!("  Warning: could not clear vectors: {}", e);
@@ -519,7 +518,9 @@ async fn main() -> Result<()> {
                     }
 
                     // Delete from Qdrant
-                    if let Ok(qdrant) = rhizome::indexer::QdrantClient::new(&config.index.qdrant_url).await {
+                    if let Ok(qdrant) =
+                        rhizome::indexer::QdrantClient::new(&config.index.qdrant_url).await
+                    {
                         if qdrant.check_health().await.unwrap_or(false) {
                             if let Err(e) = qdrant.delete_by_domain(&domain).await {
                                 println!("  Warning: could not clear vectors: {}", e);
@@ -550,7 +551,9 @@ async fn main() -> Result<()> {
                     }
 
                     // Clear Qdrant collection
-                    if let Ok(qdrant) = rhizome::indexer::QdrantClient::new(&config.index.qdrant_url).await {
+                    if let Ok(qdrant) =
+                        rhizome::indexer::QdrantClient::new(&config.index.qdrant_url).await
+                    {
                         if qdrant.check_health().await.unwrap_or(false) {
                             if let Err(e) = qdrant.delete_all_points().await {
                                 println!("  Warning: could not clear vectors: {}", e);
@@ -565,7 +568,11 @@ async fn main() -> Result<()> {
             }
         }
 
-        Commands::Sync { url, depth, verbose } => {
+        Commands::Sync {
+            url,
+            depth,
+            verbose,
+        } => {
             let level = if verbose { Level::DEBUG } else { Level::INFO };
             let subscriber = FmtSubscriber::builder()
                 .with_max_level(level)
@@ -604,11 +611,8 @@ async fn main() -> Result<()> {
             let crawl_db_path = Config::crawl_db_path();
             let raw_storage_path = Config::raw_storage_dir();
 
-            let index_engine = IndexEngine::new(
-                config.index,
-                &index_db_path,
-                &raw_storage_path,
-            ).await?;
+            let index_engine =
+                IndexEngine::new(config.index, &index_db_path, &raw_storage_path).await?;
 
             let index_stats = index_engine.index_all(&crawl_db_path).await?;
 

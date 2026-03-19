@@ -120,10 +120,7 @@ impl IndexEngine {
                     stats.pages_indexed += 1;
                     stats.chunks_created += page_stats.chunks;
                     stats.fts_documents += 1;
-                    info!(
-                        "Indexed: {} ({} chunks)",
-                        url, page_stats.chunks
-                    );
+                    info!("Indexed: {} ({} chunks)", url, page_stats.chunks);
                 }
                 Err(e) => {
                     warn!("Failed to index {}: {}", url, e);
@@ -199,7 +196,9 @@ impl IndexEngine {
         let embeddings = self.ollama.embed_documents_batch(&texts).await?;
 
         // Store in Qdrant
-        self.qdrant.upsert_chunks(&indexed_chunks, &embeddings).await?;
+        self.qdrant
+            .upsert_chunks(&indexed_chunks, &embeddings)
+            .await?;
 
         Ok(PageIndexStats {
             chunks: chunks.len(),

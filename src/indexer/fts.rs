@@ -1,5 +1,5 @@
 use anyhow::Result;
-use rusqlite::{Connection, params};
+use rusqlite::{params, Connection};
 use uuid::Uuid;
 
 pub struct FtsIndex {
@@ -138,9 +138,9 @@ impl FtsIndex {
     }
 
     pub fn get_document(&self, url: &str) -> Result<Option<FtsDocument>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT page_id, url, title, content FROM pages WHERE url = ?1",
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT page_id, url, title, content FROM pages WHERE url = ?1")?;
 
         let result = stmt.query_row(params![url], |row| {
             Ok(FtsDocument {
@@ -161,10 +161,9 @@ impl FtsIndex {
     /// Delete all documents matching a domain (URL substring match).
     pub fn delete_by_domain(&self, domain: &str) -> Result<usize> {
         let pattern = format!("%{}%", domain);
-        let count = self.conn.execute(
-            "DELETE FROM pages WHERE url LIKE ?1",
-            params![pattern],
-        )?;
+        let count = self
+            .conn
+            .execute("DELETE FROM pages WHERE url LIKE ?1", params![pattern])?;
         Ok(count)
     }
 
@@ -175,10 +174,9 @@ impl FtsIndex {
     }
 
     pub fn delete_document(&self, url: &str) -> Result<bool> {
-        let rows_affected = self.conn.execute(
-            "DELETE FROM pages WHERE url = ?1",
-            params![url],
-        )?;
+        let rows_affected = self
+            .conn
+            .execute("DELETE FROM pages WHERE url = ?1", params![url])?;
 
         Ok(rows_affected > 0)
     }
@@ -194,11 +192,9 @@ impl FtsIndex {
     }
 
     pub fn get_stats(&self) -> Result<FtsStats> {
-        let document_count: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM pages",
-            [],
-            |row| row.get(0),
-        )?;
+        let document_count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM pages", [], |row| row.get(0))?;
 
         let total_content_length: i64 = self.conn.query_row(
             "SELECT COALESCE(SUM(LENGTH(content)), 0) FROM pages",
@@ -213,7 +209,8 @@ impl FtsIndex {
     }
 
     pub fn rebuild_fts(&self) -> Result<()> {
-        self.conn.execute("INSERT INTO pages_fts(pages_fts) VALUES('rebuild')", [])?;
+        self.conn
+            .execute("INSERT INTO pages_fts(pages_fts) VALUES('rebuild')", [])?;
         Ok(())
     }
 }
@@ -253,7 +250,7 @@ fn prepare_fts_query(query: &str) -> String {
                 .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_' || *c == '.')
                 .collect();
             // Split on delimiters for sub-terms
-            for part in clean.split(|c: char| c == '.' || c == '-' || c == '_') {
+            for part in clean.split(['.', '-', '_']) {
                 let part = part.trim();
                 if !part.is_empty() {
                     parts.push(format!("\"{}\"", part));
@@ -361,12 +358,18 @@ mod tests {
         };
 
         index.index_document(&doc, "hash").unwrap();
-        assert!(index.get_document("https://example.com/test").unwrap().is_some());
+        assert!(index
+            .get_document("https://example.com/test")
+            .unwrap()
+            .is_some());
 
         let deleted = index.delete_document("https://example.com/test").unwrap();
         assert!(deleted);
 
-        assert!(index.get_document("https://example.com/test").unwrap().is_none());
+        assert!(index
+            .get_document("https://example.com/test")
+            .unwrap()
+            .is_none());
     }
 
     #[test]
@@ -423,7 +426,9 @@ mod tests {
                 title: title.to_string(),
                 content: content.to_string(),
             };
-            index.index_document(&doc, &format!("hash_{}", url)).unwrap();
+            index
+                .index_document(&doc, &format!("hash_{}", url))
+                .unwrap();
         }
 
         let deleted = index.delete_by_domain("example.com").unwrap();

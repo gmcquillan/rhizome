@@ -39,7 +39,9 @@ impl ParsedRobots {
 
             if lower.starts_with("user-agent:") {
                 // If we have accumulated rules, save them
-                if !current_user_agents.is_empty() && (!current_disallow.is_empty() || !current_allow.is_empty()) {
+                if !current_user_agents.is_empty()
+                    && (!current_disallow.is_empty() || !current_allow.is_empty())
+                {
                     for ua in &current_user_agents {
                         rules.push(RobotsRule {
                             user_agent: ua.clone(),
@@ -142,7 +144,9 @@ impl ParsedRobots {
         // Try prefix match (e.g., "Googlebot" matches "Googlebot/2.1")
         for rule in &self.rules {
             let rule_ua_lower = rule.user_agent.to_lowercase();
-            if ua_lower.starts_with(&rule_ua_lower) || rule_ua_lower.starts_with(&ua_lower.split('/').next().unwrap_or("")) {
+            if ua_lower.starts_with(&rule_ua_lower)
+                || rule_ua_lower.starts_with(ua_lower.split('/').next().unwrap_or(""))
+            {
                 return Some(rule);
             }
         }
@@ -158,8 +162,8 @@ fn path_matches(path: &str, pattern: &str) -> bool {
     }
 
     // Check for end anchor
-    let (pattern, must_end) = if pattern.ends_with('$') {
-        (&pattern[..pattern.len() - 1], true)
+    let (pattern, must_end) = if let Some(stripped) = pattern.strip_suffix('$') {
+        (stripped, true)
     } else {
         (pattern, false)
     };
@@ -246,10 +250,7 @@ impl RobotsCache {
         let expires_at = Utc::now() + Duration::hours(self.ttl_hours);
 
         let mut cache = self.cache.write().unwrap();
-        cache.insert(
-            domain.to_string(),
-            CachedRobots { parsed, expires_at },
-        );
+        cache.insert(domain.to_string(), CachedRobots { parsed, expires_at });
     }
 
     pub fn load_from_db(&self, conn: &Connection) -> Result<()> {

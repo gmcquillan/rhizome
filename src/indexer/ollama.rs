@@ -133,7 +133,7 @@ impl OllamaClient {
 
     pub async fn embed_documents_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
         let mut all_embeddings = Vec::with_capacity(texts.len());
-        let total_batches = (texts.len() + EMBED_BATCH_SIZE - 1) / EMBED_BATCH_SIZE;
+        let total_batches = texts.len().div_ceil(EMBED_BATCH_SIZE);
 
         for (batch_idx, batch) in texts.chunks(EMBED_BATCH_SIZE).enumerate() {
             debug!(
@@ -206,9 +206,10 @@ impl OllamaClient {
 
         let models: ModelList = response.json().await?;
 
-        Ok(models.models.iter().any(|m| {
-            m.name == self.model || m.name.starts_with(&format!("{}:", self.model))
-        }))
+        Ok(models
+            .models
+            .iter()
+            .any(|m| m.name == self.model || m.name.starts_with(&format!("{}:", self.model))))
     }
 
     pub fn embedding_dimension(&self) -> usize {

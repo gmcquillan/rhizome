@@ -42,19 +42,27 @@ impl RateLimiter {
     }
 
     pub async fn wait_for_domain(&self, domain: &str) {
-        // Check if we're in backoff
-        {
+        // Check if we're in backoff — compute wait duration while holding the lock,
+        // then drop the lock before awaiting.
+        let wait_duration = {
             let states = self.domain_states.read().unwrap();
-            if let Some(state) = states.get(domain) {
-                if let Some(backoff_until) = state.backoff_until {
+            states.get(domain).and_then(|state| {
+                state.backoff_until.and_then(|backoff_until| {
                     if backoff_until > Utc::now() {
-                        let wait_duration = (backoff_until - Utc::now())
-                            .to_std()
-                            .unwrap_or(std::time::Duration::from_secs(1));
-                        tokio::time::sleep(wait_duration).await;
+                        Some(
+                            (backoff_until - Utc::now())
+                                .to_std()
+                                .unwrap_or(std::time::Duration::from_secs(1)),
+                        )
+                    } else {
+                        None
                     }
-                }
-            }
+                })
+            })
+        };
+
+        if let Some(duration) = wait_duration {
+            tokio::time::sleep(duration).await;
         }
 
         // Wait for rate limiter
@@ -166,7 +174,11 @@ mod tests {
         let start = std::time::Instant::now();
         limiter.wait_for_domain("example.com").await;
         let elapsed = start.elapsed();
-        assert!(elapsed.as_millis() < 200, "First request took too long: {:?}", elapsed);
+        assert!(
+            elapsed.as_millis() < 200,
+            "First request took too long: {:?}",
+            elapsed
+        );
     }
 
     #[test]

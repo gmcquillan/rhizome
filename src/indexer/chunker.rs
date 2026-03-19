@@ -87,11 +87,12 @@ impl Chunker {
         }
 
         // Look for a good breaking point (sentence end, paragraph, or word boundary)
-        let search_start = snap_to_char_boundary(text, if max_end > 100 { max_end - 100 } else { start });
+        let search_start =
+            snap_to_char_boundary(text, if max_end > 100 { max_end - 100 } else { start });
         let search_text = &text[search_start..max_end];
 
         // Try to find sentence boundary (. ! ?)
-        if let Some(pos) = search_text.rfind(|c: char| c == '.' || c == '!' || c == '?') {
+        if let Some(pos) = search_text.rfind(['.', '!', '?']) {
             let actual_pos = search_start + pos + 1;
             // Make sure we have a reasonable chunk
             if actual_pos > start + (target_chars / 3) {
@@ -245,9 +246,9 @@ mod tests {
                 let last_char = trimmed.chars().last().unwrap();
                 // Allow some flexibility
                 assert!(
-                    last_char == '.' || last_char == '!' || last_char == '?' ||
-                    trimmed.len() < 30, // Very short chunks might not have punctuation
-                    "Chunk didn't end well: '{}'", trimmed
+                    last_char == '.' || last_char == '!' || last_char == '?' || trimmed.len() < 30, // Very short chunks might not have punctuation
+                    "Chunk didn't end well: '{}'",
+                    trimmed
                 );
             }
         }
