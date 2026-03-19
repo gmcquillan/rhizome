@@ -52,14 +52,21 @@ This starts Rhizome, Qdrant, and Ollama. Then pull the embedding model and start
 # Pull the embedding model (first time only)
 docker compose exec ollama ollama pull nomic-embed-text
 
-# Crawl a site
-docker compose run rhizome crawl https://example.com --depth 2
-
-# Index the crawled content
-docker compose run rhizome index
+# Crawl and index in one step
+docker compose run rhizome sync https://example.com --depth 2
 
 # Search
 docker compose run rhizome search "your query"
+
+# See what's indexed
+docker compose run rhizome list --verbose
+```
+
+Or crawl and index separately for more control:
+
+```bash
+docker compose run rhizome crawl https://example.com --depth 3 -j 8
+docker compose run rhizome index
 ```
 
 ## Quick Start (From Source)
@@ -67,7 +74,7 @@ docker compose run rhizome search "your query"
 ### Prerequisites
 
 - [Rust](https://rustup.rs/) (1.75+)
-- [Qdrant](https://qdrant.tech/documentation/quick-start/) running on `localhost:6333`
+- [Qdrant](https://qdrant.tech/documentation/quick-start/) running on `localhost:6334` (gRPC port)
 - [Ollama](https://ollama.ai/) running on `localhost:11434` with `nomic-embed-text` pulled
 
 ### Build and run
@@ -75,14 +82,19 @@ docker compose run rhizome search "your query"
 ```bash
 cargo build --release
 
-# Crawl
-./target/release/rhizome crawl https://example.com
+# Crawl and index in one step
+./target/release/rhizome sync https://example.com
 
-# Index
+# Or crawl and index separately
+./target/release/rhizome crawl https://example.com --depth 3 -j 8
 ./target/release/rhizome index
 
 # Search
 ./target/release/rhizome search "your query"
+
+# Manage your corpus
+./target/release/rhizome list --verbose
+./target/release/rhizome delete "https://example.com/old-page"
 ```
 
 ## CLI Reference
@@ -183,6 +195,7 @@ rate_limit = 1.5
 max_depth = 3
 timeout_secs = 30
 max_retries = 3
+max_concurrent = 4
 
 [index]
 ollama_url = "http://localhost:11434"
