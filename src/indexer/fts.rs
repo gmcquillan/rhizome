@@ -158,6 +158,22 @@ impl FtsIndex {
         }
     }
 
+    /// Delete all documents matching a domain (URL substring match).
+    pub fn delete_by_domain(&self, domain: &str) -> Result<usize> {
+        let pattern = format!("%{}%", domain);
+        let count = self.conn.execute(
+            "DELETE FROM pages WHERE url LIKE ?1",
+            params![pattern],
+        )?;
+        Ok(count)
+    }
+
+    /// Delete all documents.
+    pub fn delete_all(&self) -> Result<usize> {
+        let count = self.conn.execute("DELETE FROM pages", [])?;
+        Ok(count)
+    }
+
     pub fn delete_document(&self, url: &str) -> Result<bool> {
         let rows_affected = self.conn.execute(
             "DELETE FROM pages WHERE url = ?1",
@@ -389,6 +405,53 @@ mod tests {
         let stats = index.get_stats().unwrap();
         assert_eq!(stats.document_count, 1);
         assert!(stats.total_content_length > 0);
+    }
+
+    #[test]
+    fn test_delete_by_domain() {
+        let index = create_test_index();
+
+        let docs = vec![
+            ("https://example.com/a", "Page A", "Content A"),
+            ("https://example.com/b", "Page B", "Content B"),
+            ("https://other.com/c", "Page C", "Content C"),
+        ];
+        for (url, title, content) in &docs {
+            let doc = FtsDocument {
+                page_id: Uuid::new_v4(),
+                url: url.to_string(),
+                title: title.to_string(),
+                content: content.to_string(),
+            };
+            index.index_document(&doc, &format!("hash_{}", url)).unwrap();
+        }
+
+        let deleted = index.delete_by_domain("example.com").unwrap();
+        assert_eq!(deleted, 2);
+
+        let stats = index.get_stats().unwrap();
+        assert_eq!(stats.document_count, 1);
+    }
+
+    #[test]
+    fn test_delete_all() {
+        let index = create_test_index();
+
+        for i in 0..3 {
+            let doc = FtsDocument {
+                page_id: Uuid::new_v4(),
+                url: format!("https://example.com/{}", i),
+                title: format!("Page {}", i),
+                content: format!("Content {}", i),
+            };
+            index.index_document(&doc, &format!("hash_{}", i)).unwrap();
+        }
+
+        let deleted = index.delete_all().unwrap();
+        assert_eq!(deleted, 3);
+
+        let stats = index.get_stats().unwrap();
+        assert_eq!(stats.document_count, 0);
     }
 
     #[test]

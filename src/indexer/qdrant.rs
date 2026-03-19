@@ -152,6 +152,62 @@ impl QdrantClient {
         Ok(())
     }
 
+    /// Delete all points with URLs containing the given domain.
+    pub async fn delete_by_domain(&self, domain: &str) -> Result<()> {
+        use qdrant_client::qdrant::{ScrollPointsBuilder, PointId};
+
+        let mut offset: Option<PointId> = None;
+        let mut ids_to_delete: Vec<PointId> = Vec::new();
+
+        loop {
+            let mut scroll = ScrollPointsBuilder::new(COLLECTION_NAME)
+                .limit(100)
+                .with_payload(true);
+
+            if let Some(ref off) = offset {
+                scroll = scroll.offset(off.clone());
+            }
+
+            let result = self.client.scroll(scroll).await?;
+
+            if result.result.is_empty() {
+                break;
+            }
+
+            for point in &result.result {
+                let url = get_string_payload(&point.payload, "url");
+                if url.contains(domain) {
+                    if let Some(ref id) = point.id {
+                        ids_to_delete.push(id.clone());
+                    }
+                }
+            }
+
+            offset = result.next_page_offset;
+            if offset.is_none() {
+                break;
+            }
+        }
+
+        if !ids_to_delete.is_empty() {
+            self.client
+                .delete_points(
+                    DeletePointsBuilder::new(COLLECTION_NAME)
+                        .points(ids_to_delete),
+                )
+                .await?;
+        }
+
+        Ok(())
+    }
+
+    /// Delete all points by dropping and recreating the collection.
+    pub async fn delete_all_points(&self) -> Result<()> {
+        self.client.delete_collection(COLLECTION_NAME).await?;
+        self.ensure_collection().await?;
+        Ok(())
+    }
+
     pub async fn get_stats(&self) -> Result<CollectionStats> {
         let info = self.client.collection_info(COLLECTION_NAME).await?;
 

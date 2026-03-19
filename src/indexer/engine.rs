@@ -230,6 +230,26 @@ impl IndexEngine {
         self.qdrant.delete_by_url(url).await
     }
 
+    /// Delete all FTS documents matching a domain.
+    pub fn delete_domain(&self, domain: &str) -> Result<usize> {
+        self.fts.delete_by_domain(domain)
+    }
+
+    /// Delete all vector points matching a domain.
+    pub async fn delete_domain_vectors(&self, domain: &str) -> Result<()> {
+        self.qdrant.delete_by_domain(domain).await
+    }
+
+    /// Delete all FTS documents.
+    pub fn delete_all_fts(&self) -> Result<usize> {
+        self.fts.delete_all()
+    }
+
+    /// Delete all vector points.
+    pub async fn delete_all_vectors(&self) -> Result<()> {
+        self.qdrant.delete_all_points().await
+    }
+
     pub async fn get_vector_stats(&self) -> Result<crate::indexer::qdrant::CollectionStats> {
         self.qdrant.get_stats().await
     }

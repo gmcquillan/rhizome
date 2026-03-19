@@ -101,6 +101,13 @@ enum Commands {
         url: String,
     },
 
+    /// Reset the corpus (remove crawled and indexed data)
+    Reset {
+        /// What to reset
+        #[command(subcommand)]
+        target: ResetTarget,
+    },
+
     /// Crawl and index a URL in one step
     Sync {
         /// URL to crawl and index
@@ -154,6 +161,19 @@ impl From<SearchModeArg> for SearchMode {
             SearchModeArg::Keyword => SearchMode::Keyword,
         }
     }
+}
+
+#[derive(Subcommand)]
+enum ResetTarget {
+    /// Remove everything — crawl data, index, and vectors
+    All,
+    /// Remove a domain from crawl data, index, and vectors
+    Domain {
+        /// Domain to remove (e.g. "example.com")
+        domain: String,
+    },
+    /// Remove all indexed data but keep crawl data (re-index from scratch)
+    Index,
 }
 
 #[tokio::main]
@@ -440,6 +460,108 @@ async fn main() -> Result<()> {
                 println!("Deleted: {}", url);
             } else {
                 println!("URL not found in index: {}", url);
+            }
+        }
+
+        Commands::Reset { target } => {
+            let config = Config::load()?;
+            let index_db_path = Config::index_db_path();
+            let crawl_db_path = Config::crawl_db_path();
+            let raw_storage_path = Config::raw_storage_dir();
+
+            match target {
+                ResetTarget::All => {
+                    println!("Removing all data...");
+
+                    // Delete index database
+                    if index_db_path.exists() {
+                        std::fs::remove_file(&index_db_path)?;
+                        println!("  Removed index database");
+                    }
+
+                    // Clear Qdrant collection
+                    if let Ok(qdrant) = rhizome::indexer::QdrantClient::new(&config.index.qdrant_url).await {
+                        if qdrant.check_health().await.unwrap_or(false) {
+                            if let Err(e) = qdrant.delete_all_points().await {
+                                println!("  Warning: could not clear vectors: {}", e);
+                            } else {
+                                println!("  Cleared vector index");
+                            }
+                        }
+                    }
+
+                    // Clear crawl database
+                    if crawl_db_path.exists() {
+                        let conn = rhizome::db::init_crawl_db(&crawl_db_path)?;
+                        let frontier = rhizome::crawler::Frontier::new(conn);
+                        let count = frontier.clear()?;
+                        println!("  Removed {} URLs from crawl database", count);
+                    }
+
+                    // Delete raw storage
+                    if raw_storage_path.exists() {
+                        std::fs::remove_dir_all(&raw_storage_path)?;
+                        println!("  Removed raw storage");
+                    }
+
+                    println!("Done. All data has been removed.");
+                }
+
+                ResetTarget::Domain { domain } => {
+                    println!("Removing all data for {}...", domain);
+
+                    // Delete from FTS index
+                    if index_db_path.exists() {
+                        let conn = rusqlite::Connection::open(&index_db_path)?;
+                        let fts = rhizome::indexer::FtsIndex::new(conn)?;
+                        let fts_count = fts.delete_by_domain(&domain)?;
+                        println!("  Removed {} pages from index", fts_count);
+                    }
+
+                    // Delete from Qdrant
+                    if let Ok(qdrant) = rhizome::indexer::QdrantClient::new(&config.index.qdrant_url).await {
+                        if qdrant.check_health().await.unwrap_or(false) {
+                            if let Err(e) = qdrant.delete_by_domain(&domain).await {
+                                println!("  Warning: could not clear vectors: {}", e);
+                            } else {
+                                println!("  Cleared matching vectors");
+                            }
+                        }
+                    }
+
+                    // Delete from frontier
+                    if crawl_db_path.exists() {
+                        let conn = rhizome::db::init_crawl_db(&crawl_db_path)?;
+                        let frontier = rhizome::crawler::Frontier::new(conn);
+                        let count = frontier.delete_by_domain(&domain)?;
+                        println!("  Removed {} URLs from crawl database", count);
+                    }
+
+                    println!("Done.");
+                }
+
+                ResetTarget::Index => {
+                    println!("Removing indexed data (keeping crawl data)...");
+
+                    // Delete index database
+                    if index_db_path.exists() {
+                        std::fs::remove_file(&index_db_path)?;
+                        println!("  Removed index database");
+                    }
+
+                    // Clear Qdrant collection
+                    if let Ok(qdrant) = rhizome::indexer::QdrantClient::new(&config.index.qdrant_url).await {
+                        if qdrant.check_health().await.unwrap_or(false) {
+                            if let Err(e) = qdrant.delete_all_points().await {
+                                println!("  Warning: could not clear vectors: {}", e);
+                            } else {
+                                println!("  Cleared vector index");
+                            }
+                        }
+                    }
+
+                    println!("Done. Run 'rhizome index' to re-index from crawl data.");
+                }
             }
         }
 

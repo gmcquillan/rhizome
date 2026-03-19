@@ -155,6 +155,26 @@ List all indexed URLs.
 
 Remove a URL from the search index (both FTS and vector).
 
+### `rhizome reset <TARGET>`
+
+Reset the corpus at different granularities.
+
+#### `rhizome reset all`
+
+Remove everything — crawl data, index database, vectors, and raw storage. Start completely fresh.
+
+#### `rhizome reset domain <DOMAIN>`
+
+Remove all pages matching a domain from the crawl database, FTS index, and vector index.
+
+```bash
+rhizome reset domain example.com
+```
+
+#### `rhizome reset index`
+
+Remove all indexed data (FTS database and vectors) but keep crawl data and raw storage. Re-index with `rhizome index`.
+
 ### `rhizome sync <URL>`
 
 Crawl and index a URL in one step.

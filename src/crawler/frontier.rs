@@ -238,6 +238,21 @@ impl Frontier {
         })
     }
 
+    /// Delete all URLs matching a domain pattern.
+    pub fn delete_by_domain(&self, domain: &str) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let pattern = format!("%{}%", domain);
+        let count = conn.execute("DELETE FROM urls WHERE url LIKE ?1", params![pattern])?;
+        Ok(count)
+    }
+
+    /// Clear all URLs from the frontier.
+    pub fn clear(&self) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let count = conn.execute("DELETE FROM urls", [])?;
+        Ok(count)
+    }
+
     pub fn reset_in_progress(&self) -> Result<usize> {
         let conn = self.conn.lock().unwrap();
         let count = conn.execute(
@@ -365,6 +380,41 @@ mod tests {
         let stats = frontier.get_stats().unwrap();
         assert_eq!(stats.in_progress, 1);
         assert_eq!(stats.pending, 0);
+    }
+
+    #[test]
+    fn test_delete_by_domain() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("test.db");
+        let conn = init_crawl_db(&db_path).unwrap();
+        let frontier = Frontier::new(conn);
+
+        frontier.add_url("https://example.com/a", 0).unwrap();
+        frontier.add_url("https://example.com/b", 0).unwrap();
+        frontier.add_url("https://other.com/c", 0).unwrap();
+
+        let deleted = frontier.delete_by_domain("example.com").unwrap();
+        assert_eq!(deleted, 2);
+
+        let stats = frontier.get_stats().unwrap();
+        assert_eq!(stats.total(), 1);
+    }
+
+    #[test]
+    fn test_clear() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("test.db");
+        let conn = init_crawl_db(&db_path).unwrap();
+        let frontier = Frontier::new(conn);
+
+        frontier.add_url("https://example.com/a", 0).unwrap();
+        frontier.add_url("https://other.com/b", 0).unwrap();
+
+        let deleted = frontier.clear().unwrap();
+        assert_eq!(deleted, 2);
+
+        let stats = frontier.get_stats().unwrap();
+        assert_eq!(stats.total(), 0);
     }
 
     #[test]
