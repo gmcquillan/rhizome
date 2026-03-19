@@ -1,0 +1,9 @@
+target/
+.git/
+.github/
+*.db
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
