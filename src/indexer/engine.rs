@@ -15,6 +15,10 @@ use uuid::Uuid;
 
 /// Check if a URL should be indexed based on known junk patterns.
 /// Returns false for user profiles, settings, login pages, etc.
+///
+/// Note: `TextExtractor::url_quality_penalty` also penalizes some URL patterns
+/// (pagination, tags, sort orders) that ARE worth indexing but at reduced quality.
+/// This function blocks URLs that should never be indexed at all.
 fn should_index_url(url: &str) -> bool {
     let skip_patterns = [
         "/user?id=",

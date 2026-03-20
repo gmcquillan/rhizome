@@ -247,16 +247,8 @@ impl<'a> HybridSearcher<'a> {
         // 5b. Sort by quality-weighted combined RRF score (descending)
         let mut results: Vec<_> = url_scores.into_values().collect();
         results.sort_by(|a, b| {
-            let quality_boost_a = 0.5 + a.quality_score as f64;
-            let overlap_boost_a = 1.0 + 0.3 * compute_query_overlap(query, &a.title, &a.description);
-            let title_boost_a = compute_title_boost(query, &a.title);
-            let score_a = (a.rrf_vector + a.rrf_keyword) * quality_boost_a * overlap_boost_a * title_boost_a;
-
-            let quality_boost_b = 0.5 + b.quality_score as f64;
-            let overlap_boost_b = 1.0 + 0.3 * compute_query_overlap(query, &b.title, &b.description);
-            let title_boost_b = compute_title_boost(query, &b.title);
-            let score_b = (b.rrf_vector + b.rrf_keyword) * quality_boost_b * overlap_boost_b * title_boost_b;
-
+            let score_a = Self::compute_final_score(a, query);
+            let score_b = Self::compute_final_score(b, query);
             score_b.partial_cmp(&score_a).unwrap()
         });
 
@@ -267,10 +259,7 @@ impl<'a> HybridSearcher<'a> {
         results
             .into_iter()
             .map(|entry| {
-                let quality_boost = 0.5 + entry.quality_score as f64;
-                let overlap_boost = 1.0 + 0.3 * compute_query_overlap(query, &entry.title, &entry.description);
-                let title_boost = compute_title_boost(query, &entry.title);
-                let final_score = (entry.rrf_vector + entry.rrf_keyword) * quality_boost * overlap_boost * title_boost;
+                let final_score = Self::compute_final_score(&entry, query);
                 HybridSearchResult {
                     url: entry.url,
                     title: entry.title,
@@ -283,6 +272,15 @@ impl<'a> HybridSearcher<'a> {
                 }
             })
             .collect()
+    }
+
+    /// Compute the final boosted score for an RRF entry.
+    /// Combines quality boost, query-overlap boost, and title-match boost.
+    fn compute_final_score(entry: &RrfEntry, query: &str) -> f64 {
+        let quality_boost = 0.5 + entry.quality_score as f64;
+        let overlap_boost = 1.0 + 0.3 * compute_query_overlap(query, &entry.title, &entry.description);
+        let title_boost = compute_title_boost(query, &entry.title);
+        (entry.rrf_vector + entry.rrf_keyword) * quality_boost * overlap_boost * title_boost
     }
 
     /// Suppress near-duplicate results by SimHash Hamming distance.

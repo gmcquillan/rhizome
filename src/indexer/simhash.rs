@@ -10,6 +10,10 @@ use std::hash::{Hash, Hasher};
 /// 4. Final hash: bit=1 where sum>0, bit=0 where sum<=0
 ///
 /// Two documents with Hamming distance ≤10 share roughly 80%+ content.
+///
+/// Note: Uses `DefaultHasher` which is not guaranteed stable across Rust versions.
+/// If the hash algorithm changes after a toolchain upgrade, a reindex will recalculate
+/// all SimHash values. Existing near-duplicate detection may silently degrade until then.
 pub fn compute_simhash(text: &str) -> u64 {
     let words: Vec<&str> = text.split_whitespace().collect();
 
