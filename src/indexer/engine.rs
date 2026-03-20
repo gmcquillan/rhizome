@@ -153,7 +153,7 @@ impl IndexEngine {
         let html = self.storage.read(content_hash)?;
 
         // Extract text content
-        let extracted = self.text_extractor.extract(&html);
+        let extracted = self.text_extractor.extract(&html, url);
 
         if extracted.content.is_empty() {
             debug!("No content extracted from {}", url);

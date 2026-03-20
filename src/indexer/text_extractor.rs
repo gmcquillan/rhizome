@@ -87,7 +87,7 @@ impl TextExtractor {
         }
     }
 
-    pub fn extract(&self, html: &str) -> ExtractedContent {
+    pub fn extract(&self, html: &str, url: &str) -> ExtractedContent {
         let document = Html::parse_document(html);
 
         // Extract title
@@ -128,6 +128,10 @@ impl TextExtractor {
             &headings,
             paragraph_count,
         );
+
+        // Apply URL-based penalty
+        let url_penalty = Self::url_quality_penalty(url);
+        let quality_score = quality_score * url_penalty;
 
         ExtractedContent {
             title,
@@ -223,6 +227,47 @@ impl TextExtractor {
             + 0.20 * paragraph_score;
 
         combined as f32
+    }
+
+    /// Compute a URL-based quality multiplier (0.0-1.0).
+    /// Pages with URL patterns indicating listings, profiles, settings, or pagination
+    /// get penalized. Clean article-like URLs get 1.0 (no penalty).
+    pub fn url_quality_penalty(url: &str) -> f32 {
+        // Near-zero value pages: settings, login, submit forms
+        let junk_patterns = ["/settings", "/login", "/register", "/submit", "/forgot"];
+        for pat in &junk_patterns {
+            if url.contains(pat) {
+                return 0.2;
+            }
+        }
+
+        // User profile pages (very low content value for search)
+        if url.contains("/user?") || (url.contains("/user/") && !url.contains("/user/blog")) {
+            return 0.4;
+        }
+
+        // Pagination variants
+        if url.contains("?p=") || url.contains("&p=") || url.contains("?page=") || url.contains("?after=") {
+            return 0.5;
+        }
+
+        // Sort/order variants (near-duplicate listing views)
+        if url.contains("?order=") || url.contains("&order=") {
+            return 0.5;
+        }
+
+        // Tag/filter listing pages
+        if url.contains("?tag=") || url.contains("&tag=") {
+            return 0.6;
+        }
+
+        // HN item pages (comment threads — moderate value)
+        if url.contains("/item?id=") {
+            return 0.7;
+        }
+
+        // No penalty for clean URLs
+        1.0
     }
 
     fn extract_content(&self, document: &Html) -> String {
@@ -371,7 +416,7 @@ mod tests {
     fn test_extract_title() {
         let html = "<html><head><title>Test Page</title></head><body></body></html>";
         let extractor = TextExtractor::new();
-        let content = extractor.extract(html);
+        let content = extractor.extract(html, "https://example.com/article");
         assert_eq!(content.title, "Test Page");
     }
 
@@ -380,7 +425,7 @@ mod tests {
         let html =
             r#"<html><head><meta name="description" content="Page description"></head></html>"#;
         let extractor = TextExtractor::new();
-        let content = extractor.extract(html);
+        let content = extractor.extract(html, "https://example.com/article");
         assert_eq!(content.description, Some("Page description".to_string()));
     }
 
@@ -388,7 +433,7 @@ mod tests {
     fn test_extract_headings() {
         let html = "<html><body><h1>Main Title</h1><h2>Section</h2><p>Content</p></body></html>";
         let extractor = TextExtractor::new();
-        let content = extractor.extract(html);
+        let content = extractor.extract(html, "https://example.com/article");
         assert!(content.headings.contains(&"Main Title".to_string()));
         assert!(content.headings.contains(&"Section".to_string()));
     }
@@ -403,7 +448,7 @@ mod tests {
             "</body></html>"
         );
         let extractor = TextExtractor::new();
-        let content = extractor.extract(html);
+        let content = extractor.extract(html, "https://example.com/article");
         assert!(content.content.contains("Main content"));
         assert!(!content.content.contains("Navigation"));
         assert!(!content.content.contains("Footer"));
@@ -418,7 +463,7 @@ mod tests {
             "</body></html>"
         );
         let extractor = TextExtractor::new();
-        let content = extractor.extract(html);
+        let content = extractor.extract(html, "https://example.com/article");
         assert!(content.content.contains("Real content"));
         assert!(!content.content.contains("var x"));
     }
@@ -427,7 +472,7 @@ mod tests {
     fn test_clean_whitespace() {
         let html = "<html><body><p>  Multiple   spaces   here  </p></body></html>";
         let extractor = TextExtractor::new();
-        let content = extractor.extract(html);
+        let content = extractor.extract(html, "https://example.com/article");
         assert!(!content.content.contains("  "));
     }
 
@@ -435,7 +480,7 @@ mod tests {
     fn test_preserves_paragraph_breaks() {
         let html = "<html><body><article><p>First paragraph.</p><p>Second paragraph.</p></article></body></html>";
         let extractor = TextExtractor::new();
-        let result = extractor.extract(html);
+        let result = extractor.extract(html, "https://example.com/article");
         assert!(
             result
                 .content
@@ -449,7 +494,7 @@ mod tests {
     fn test_preserves_list_items() {
         let html = "<html><body><article><ul><li>Item one</li><li>Item two</li><li>Item three</li></ul></article></body></html>";
         let extractor = TextExtractor::new();
-        let result = extractor.extract(html);
+        let result = extractor.extract(html, "https://example.com/article");
         assert!(
             result.content.contains("Item one\n"),
             "Expected list items on separate lines, got: {}",
@@ -461,7 +506,7 @@ mod tests {
     fn test_preserves_heading_breaks() {
         let html = "<html><body><article><h2>Section Title</h2><p>Content here.</p></article></body></html>";
         let extractor = TextExtractor::new();
-        let result = extractor.extract(html);
+        let result = extractor.extract(html, "https://example.com/article");
         assert!(
             result.content.contains("Section Title\n"),
             "Expected newline after heading, got: {}",
@@ -473,7 +518,7 @@ mod tests {
     fn test_preserves_code_blocks() {
         let html = "<html><body><article><pre><code>fn main() {\n    println!(\"hello\");\n}</code></pre></article></body></html>";
         let extractor = TextExtractor::new();
-        let result = extractor.extract(html);
+        let result = extractor.extract(html, "https://example.com/article");
         assert!(
             result.content.contains("fn main()"),
             "Expected code preserved, got: {}",
@@ -497,7 +542,7 @@ mod tests {
             "</article></body></html>"
         );
         let extractor = TextExtractor::new();
-        let content = extractor.extract(html);
+        let content = extractor.extract(html, "https://example.com/article");
         assert!(
             content.quality_score > 0.5,
             "Good article should score > 0.5, got {}",
@@ -514,7 +559,7 @@ mod tests {
         }
         html.push_str("</article></body></html>");
         let extractor = TextExtractor::new();
-        let content = extractor.extract(&html);
+        let content = extractor.extract(&html, "https://example.com/article");
         assert!(
             content.quality_score < 0.5,
             "Link dump should score < 0.5, got {}",
@@ -532,11 +577,48 @@ mod tests {
     fn test_br_tags_become_newlines() {
         let html = "<html><body><article><p>Line one<br>Line two<br/>Line three</p></article></body></html>";
         let extractor = TextExtractor::new();
-        let result = extractor.extract(html);
+        let result = extractor.extract(html, "https://example.com/article");
         assert!(
             result.content.contains("Line one\nLine two\nLine three"),
             "Expected br as newlines, got: {}",
             result.content
         );
+    }
+
+    #[test]
+    fn test_url_penalty_listing_page() {
+        let penalty = TextExtractor::url_quality_penalty("https://tildes.net/?order=votes");
+        assert!(penalty < 1.0, "Listing URL should be penalized, got {}", penalty);
+        assert!(penalty >= 0.3, "Penalty shouldn't be too harsh, got {}", penalty);
+    }
+
+    #[test]
+    fn test_url_penalty_tag_page() {
+        let penalty = TextExtractor::url_quality_penalty("https://tildes.net/?tag=linux");
+        assert!(penalty < 1.0, "Tag page should be penalized, got {}", penalty);
+    }
+
+    #[test]
+    fn test_url_penalty_user_profile() {
+        let penalty = TextExtractor::url_quality_penalty("https://news.ycombinator.com/user?id=foo");
+        assert!(penalty <= 0.5, "User profile should be heavily penalized, got {}", penalty);
+    }
+
+    #[test]
+    fn test_url_penalty_pagination() {
+        let penalty = TextExtractor::url_quality_penalty("https://example.com/page?p=2");
+        assert!(penalty < 1.0, "Pagination should be penalized, got {}", penalty);
+    }
+
+    #[test]
+    fn test_url_penalty_article() {
+        let penalty = TextExtractor::url_quality_penalty("https://example.com/blog/my-article");
+        assert!((penalty - 1.0).abs() < f32::EPSILON, "Clean article URL should not be penalized, got {}", penalty);
+    }
+
+    #[test]
+    fn test_url_penalty_settings() {
+        let penalty = TextExtractor::url_quality_penalty("https://tildes.net/settings/filters");
+        assert!(penalty <= 0.3, "Settings page should be heavily penalized, got {}", penalty);
     }
 }
