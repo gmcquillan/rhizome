@@ -23,6 +23,7 @@ pub struct FtsSearchResult {
     pub page_id: Uuid,
     pub url: String,
     pub title: String,
+    pub description: String,
     pub snippet: String,
     pub rank: f64,
     pub quality_score: f32,
@@ -212,6 +213,7 @@ impl FtsIndex {
                 p.page_id,
                 p.url,
                 p.title,
+                p.description,
                 snippet(pages_fts, 3, '<mark>', '</mark>', '...', 32) as snippet,
                 bm25(pages_fts, 1.0, 2.0, 3.0, 1.0) as rank,
                 p.quality_score,
@@ -229,10 +231,11 @@ impl FtsIndex {
                 page_id: row.get::<_, String>(0)?.parse().unwrap_or(Uuid::nil()),
                 url: row.get(1)?,
                 title: row.get(2)?,
-                snippet: row.get(3)?,
-                rank: row.get(4)?,
-                quality_score: row.get::<_, f64>(5).unwrap_or(0.5) as f32,
-                content_simhash: row.get::<_, i64>(6).unwrap_or(0) as u64,
+                description: row.get::<_, String>(3).unwrap_or_default(),
+                snippet: row.get(4)?,
+                rank: row.get(5)?,
+                quality_score: row.get::<_, f64>(6).unwrap_or(0.5) as f32,
+                content_simhash: row.get::<_, i64>(7).unwrap_or(0) as u64,
             })
         })?;
 

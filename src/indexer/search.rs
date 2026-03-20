@@ -87,7 +87,7 @@ impl<'a> HybridSearcher<'a> {
         );
 
         // Apply Reciprocal Rank Fusion
-        let fused = self.reciprocal_rank_fusion(&vector_results, &keyword_results);
+        let fused = self.reciprocal_rank_fusion(query, &vector_results, &keyword_results);
 
         // Take top results
         let results: Vec<HybridSearchResult> = fused.into_iter().take(limit).collect();
@@ -148,6 +148,7 @@ impl<'a> HybridSearcher<'a> {
 
     fn reciprocal_rank_fusion(
         &self,
+        query: &str,
         vector_results: &[VectorSearchResult],
         keyword_results: &[FtsSearchResult],
     ) -> Vec<HybridSearchResult> {
@@ -192,6 +193,7 @@ impl<'a> HybridSearcher<'a> {
                 .or_insert(RrfEntry {
                     url: result.url.clone(),
                     title: result.title.clone(),
+                    description: String::new(),
                     snippet: truncate_snippet(&result.chunk_text, 200),
                     rrf_vector: rrf_score,
                     rrf_keyword: 0.0,
@@ -217,6 +219,9 @@ impl<'a> HybridSearcher<'a> {
                             entry.snippet = result.snippet.clone();
                         }
                     }
+                    if entry.description.is_empty() {
+                        entry.description = result.description.clone();
+                    }
                     // Take max quality score
                     if result.quality_score > entry.quality_score {
                         entry.quality_score = result.quality_score;
@@ -228,6 +233,7 @@ impl<'a> HybridSearcher<'a> {
                 .or_insert(RrfEntry {
                     url: result.url.clone(),
                     title: result.title.clone(),
+                    description: result.description.clone(),
                     snippet: result.snippet.clone(),
                     rrf_vector: 0.0,
                     rrf_keyword: rrf_score,
@@ -242,9 +248,15 @@ impl<'a> HybridSearcher<'a> {
         let mut results: Vec<_> = url_scores.into_values().collect();
         results.sort_by(|a, b| {
             let quality_boost_a = 0.5 + a.quality_score as f64;
+            let overlap_boost_a = 1.0 + 0.3 * compute_query_overlap(query, &a.title, &a.description);
+            let title_boost_a = compute_title_boost(query, &a.title);
+            let score_a = (a.rrf_vector + a.rrf_keyword) * quality_boost_a * overlap_boost_a * title_boost_a;
+
             let quality_boost_b = 0.5 + b.quality_score as f64;
-            let score_a = (a.rrf_vector + a.rrf_keyword) * quality_boost_a;
-            let score_b = (b.rrf_vector + b.rrf_keyword) * quality_boost_b;
+            let overlap_boost_b = 1.0 + 0.3 * compute_query_overlap(query, &b.title, &b.description);
+            let title_boost_b = compute_title_boost(query, &b.title);
+            let score_b = (b.rrf_vector + b.rrf_keyword) * quality_boost_b * overlap_boost_b * title_boost_b;
+
             score_b.partial_cmp(&score_a).unwrap()
         });
 
@@ -256,7 +268,9 @@ impl<'a> HybridSearcher<'a> {
             .into_iter()
             .map(|entry| {
                 let quality_boost = 0.5 + entry.quality_score as f64;
-                let final_score = (entry.rrf_vector + entry.rrf_keyword) * quality_boost;
+                let overlap_boost = 1.0 + 0.3 * compute_query_overlap(query, &entry.title, &entry.description);
+                let title_boost = compute_title_boost(query, &entry.title);
+                let final_score = (entry.rrf_vector + entry.rrf_keyword) * quality_boost * overlap_boost * title_boost;
                 HybridSearchResult {
                     url: entry.url,
                     title: entry.title,
@@ -304,6 +318,7 @@ impl<'a> HybridSearcher<'a> {
 struct RrfEntry {
     url: String,
     title: String,
+    description: String,
     snippet: String,
     rrf_vector: f64,
     rrf_keyword: f64,
@@ -311,6 +326,55 @@ struct RrfEntry {
     keyword_rank: Option<usize>,
     quality_score: f32,
     content_simhash: u64,
+}
+
+/// Compute what fraction of query terms appear in the title + description.
+/// Returns 0.0-1.0.
+fn compute_query_overlap(query: &str, title: &str, description: &str) -> f64 {
+    let query_terms: Vec<String> = query
+        .split_whitespace()
+        .map(|t| t.to_lowercase())
+        .filter(|t| t.len() > 2)
+        .collect();
+
+    if query_terms.is_empty() {
+        return 0.0;
+    }
+
+    let haystack = format!("{} {}", title, description).to_lowercase();
+
+    let matches = query_terms
+        .iter()
+        .filter(|term| haystack.contains(term.as_str()))
+        .count();
+
+    matches as f64 / query_terms.len() as f64
+}
+
+/// Compute a title-match boost multiplier.
+/// If any query terms appear in the title, boost the result.
+/// Returns 1.0 (no boost) to 1.4 (strong title match).
+fn compute_title_boost(query: &str, title: &str) -> f64 {
+    let query_terms: Vec<String> = query
+        .split_whitespace()
+        .map(|t| t.to_lowercase())
+        .filter(|t| t.len() > 2)
+        .collect();
+
+    if query_terms.is_empty() {
+        return 1.0;
+    }
+
+    let title_lower = title.to_lowercase();
+    let matches = query_terms
+        .iter()
+        .filter(|term| title_lower.contains(term.as_str()))
+        .count();
+
+    let match_ratio = matches as f64 / query_terms.len() as f64;
+
+    // 0% match = 1.0x, 100% match = 1.4x
+    1.0 + 0.4 * match_ratio
 }
 
 fn truncate_snippet(text: &str, max_len: usize) -> String {
@@ -376,5 +440,23 @@ mod tests {
 
         assert!(score1 > score2);
         assert!((score1 - 0.0164).abs() < 0.001);
+    }
+
+    #[test]
+    fn test_query_term_overlap() {
+        let score = compute_query_overlap("climate change energy", "Climate Change: A Comprehensive Guide", "This article about climate change discusses energy policy");
+        assert!(score > 0.5, "High overlap should score > 0.5, got {}", score);
+
+        let score_low = compute_query_overlap("climate change energy", "Tildes", "Various topics from the community");
+        assert!(score_low < 0.3, "Low overlap should score < 0.3, got {}", score_low);
+    }
+
+    #[test]
+    fn test_title_match_boost() {
+        let boost = compute_title_boost("climate change", "Climate Change: What You Need to Know");
+        assert!(boost > 1.0, "Title match should boost > 1.0, got {}", boost);
+
+        let no_boost = compute_title_boost("climate change", "Tildes");
+        assert!((no_boost - 1.0).abs() < f64::EPSILON, "No title match should be 1.0, got {}", no_boost);
     }
 }
