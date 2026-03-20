@@ -17,3 +17,6 @@ Thumbs.db
 
 # Local data (created at runtime)
 *.db
+
+# Git worktrees
+.worktrees/
