@@ -31,18 +31,18 @@ pub fn compute_simhash(text: &str) -> u64 {
         shingle.hash(&mut hasher);
         let hash = hasher.finish();
 
-        for i in 0..64 {
+        for (i, count) in v.iter_mut().enumerate() {
             if (hash >> i) & 1 == 1 {
-                v[i] += 1;
+                *count += 1;
             } else {
-                v[i] -= 1;
+                *count -= 1;
             }
         }
     }
 
     let mut simhash: u64 = 0;
-    for i in 0..64 {
-        if v[i] > 0 {
+    for (i, count) in v.iter().enumerate() {
+        if *count > 0 {
             simhash |= 1u64 << i;
         }
     }

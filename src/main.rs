@@ -415,6 +415,9 @@ async fn main() -> Result<()> {
                 }
                 if verbose {
                     println!("   Quality: {:.2}", result.quality_score);
+                    if result.content_simhash != 0 {
+                        println!("   SimHash: {:016x}", result.content_simhash);
+                    }
                 }
                 println!("   {}", result.snippet);
                 println!();
