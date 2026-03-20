@@ -13,6 +13,29 @@ use std::path::Path;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
+/// Check if a URL should be indexed based on known junk patterns.
+/// Returns false for user profiles, settings, login pages, etc.
+fn should_index_url(url: &str) -> bool {
+    let skip_patterns = [
+        "/user?id=",
+        "/settings",
+        "/login",
+        "/register",
+        "/submit",
+        "/forgot",
+        "/flag",
+        "/reply",
+    ];
+
+    for pattern in &skip_patterns {
+        if url.contains(pattern) {
+            return false;
+        }
+    }
+
+    true
+}
+
 pub struct IndexEngine {
     #[allow(dead_code)]
     config: IndexConfig,
@@ -139,6 +162,12 @@ impl IndexEngine {
         // Check if already indexed with same content
         if self.fts.is_indexed(content_hash)? {
             debug!("Already indexed (unchanged): {}", url);
+            return Ok(PageIndexStats { chunks: 0 });
+        }
+
+        // Skip URLs that match junk patterns
+        if !should_index_url(url) {
+            debug!("Skipping junk URL: {}", url);
             return Ok(PageIndexStats { chunks: 0 });
         }
 
@@ -277,6 +306,18 @@ struct PageIndexStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_should_index_url() {
+        assert!(should_index_url("https://example.com/blog/article"));
+        assert!(should_index_url("https://tildes.net/~science"));
+        assert!(should_index_url("https://news.ycombinator.com/item?id=12345"));
+
+        assert!(!should_index_url("https://news.ycombinator.com/user?id=someone"));
+        assert!(!should_index_url("https://tildes.net/settings/filters"));
+        assert!(!should_index_url("https://example.com/login"));
+        assert!(!should_index_url("https://news.ycombinator.com/submit"));
+    }
 
     #[test]
     fn test_index_stats() {
