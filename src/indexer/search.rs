@@ -36,6 +36,7 @@ pub struct HybridSearchResult {
     pub vector_rank: Option<usize>,
     pub keyword_rank: Option<usize>,
     pub quality_score: f32,
+    pub content_simhash: u64,
 }
 
 pub struct HybridSearcher<'a> {
@@ -108,6 +109,7 @@ impl<'a> HybridSearcher<'a> {
                 vector_rank: Some(i + 1),
                 keyword_rank: None,
                 quality_score: r.quality_score,
+                content_simhash: r.content_simhash,
             })
             .collect())
     }
@@ -126,6 +128,7 @@ impl<'a> HybridSearcher<'a> {
                 vector_rank: None,
                 keyword_rank: Some(i + 1),
                 quality_score: r.quality_score,
+                content_simhash: r.content_simhash,
             })
             .collect())
     }
@@ -195,6 +198,7 @@ impl<'a> HybridSearcher<'a> {
                     vector_rank: Some(rank + 1),
                     keyword_rank: None,
                     quality_score: result.quality_score,
+                    content_simhash: result.content_simhash,
                 });
         }
 
@@ -217,6 +221,9 @@ impl<'a> HybridSearcher<'a> {
                     if result.quality_score > entry.quality_score {
                         entry.quality_score = result.quality_score;
                     }
+                    if entry.content_simhash == 0 {
+                        entry.content_simhash = result.content_simhash;
+                    }
                 })
                 .or_insert(RrfEntry {
                     url: result.url.clone(),
@@ -227,6 +234,7 @@ impl<'a> HybridSearcher<'a> {
                     vector_rank: None,
                     keyword_rank: Some(rank + 1),
                     quality_score: result.quality_score,
+                    content_simhash: result.content_simhash,
                 });
         }
 
@@ -239,6 +247,9 @@ impl<'a> HybridSearcher<'a> {
             let score_b = (b.rrf_vector + b.rrf_keyword) * quality_boost_b;
             score_b.partial_cmp(&score_a).unwrap()
         });
+
+        // Near-duplicate suppression
+        let results = Self::suppress_near_duplicates(results);
 
         // Convert to HybridSearchResult
         results
@@ -254,9 +265,39 @@ impl<'a> HybridSearcher<'a> {
                     vector_rank: entry.vector_rank,
                     keyword_rank: entry.keyword_rank,
                     quality_score: entry.quality_score,
+                    content_simhash: entry.content_simhash,
                 }
             })
             .collect()
+    }
+
+    /// Suppress near-duplicate results by SimHash Hamming distance.
+    /// Keeps the highest-scoring URL from each cluster of near-duplicates.
+    fn suppress_near_duplicates(results: Vec<RrfEntry>) -> Vec<RrfEntry> {
+        use crate::indexer::simhash::hamming_distance;
+
+        const MAX_HAMMING_DISTANCE: u32 = 10;
+
+        let mut kept: Vec<RrfEntry> = Vec::new();
+
+        for entry in results {
+            if entry.content_simhash == 0 {
+                kept.push(entry);
+                continue;
+            }
+
+            let is_duplicate = kept.iter().any(|existing| {
+                existing.content_simhash != 0
+                    && hamming_distance(existing.content_simhash, entry.content_simhash)
+                        <= MAX_HAMMING_DISTANCE
+            });
+
+            if !is_duplicate {
+                kept.push(entry);
+            }
+        }
+
+        kept
     }
 }
 
@@ -269,6 +310,7 @@ struct RrfEntry {
     vector_rank: Option<usize>,
     keyword_rank: Option<usize>,
     quality_score: f32,
+    content_simhash: u64,
 }
 
 fn truncate_snippet(text: &str, max_len: usize) -> String {

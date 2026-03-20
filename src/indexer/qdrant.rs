@@ -24,6 +24,7 @@ pub struct IndexedChunk {
     pub chunk_index: usize,
     pub page_id: Uuid,
     pub quality_score: f32,
+    pub content_simhash: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -35,6 +36,7 @@ pub struct SearchResult {
     pub chunk_index: usize,
     pub score: f32,
     pub quality_score: f32,
+    pub content_simhash: u64,
 }
 
 impl QdrantClient {
@@ -97,6 +99,7 @@ impl QdrantClient {
                     ("chunk_index".to_string(), (chunk.chunk_index as i64).into()),
                     ("page_id".to_string(), chunk.page_id.to_string().into()),
                     ("quality_score".to_string(), (chunk.quality_score as f64).into()),
+                    ("content_simhash".to_string(), (chunk.content_simhash as i64).into()),
                 ]
                 .into_iter()
                 .collect();
@@ -137,6 +140,7 @@ impl QdrantClient {
                     chunk_index: get_int_payload(&payload, "chunk_index") as usize,
                     score: point.score,
                     quality_score: get_double_payload(&payload, "quality_score") as f32,
+                    content_simhash: get_int_payload(&payload, "content_simhash") as u64,
                 }
             })
             .collect();
@@ -281,6 +285,7 @@ mod tests {
             chunk_index: 0,
             page_id: Uuid::new_v4(),
             quality_score: 0.75,
+            content_simhash: 0,
         };
 
         assert_eq!(chunk.url, "https://example.com");
@@ -297,6 +302,7 @@ mod tests {
             chunk_index: 0,
             score: 0.95,
             quality_score: 0.8,
+            content_simhash: 0,
         };
 
         assert!(result.score > 0.9);

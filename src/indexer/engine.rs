@@ -5,6 +5,7 @@ use crate::indexer::fts::{FtsDocument, FtsIndex};
 use crate::indexer::ollama::OllamaClient;
 use crate::indexer::qdrant::{IndexedChunk, QdrantClient};
 use crate::indexer::search::{HybridSearchResult, HybridSearcher, SearchMode};
+use crate::indexer::simhash::compute_simhash;
 use crate::indexer::text_extractor::TextExtractor;
 use anyhow::{anyhow, Result};
 use rusqlite::Connection;
@@ -155,6 +156,8 @@ impl IndexEngine {
         // Extract text content
         let extracted = self.text_extractor.extract(&html, url);
 
+        let content_simhash = compute_simhash(&extracted.content);
+
         if extracted.content.is_empty() {
             debug!("No content extracted from {}", url);
             return Ok(PageIndexStats { chunks: 0 });
@@ -171,7 +174,7 @@ impl IndexEngine {
             content: extracted.content.clone(),
             quality_score: extracted.quality_score,
             heading_count: extracted.headings.len(),
-            content_simhash: 0,
+            content_simhash,
         };
         self.fts.index_document(&fts_doc, content_hash)?;
 
@@ -199,6 +202,7 @@ impl IndexEngine {
                 chunk_index: chunk.index,
                 page_id,
                 quality_score: extracted.quality_score,
+                content_simhash,
             })
             .collect();
 
