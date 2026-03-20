@@ -35,6 +35,7 @@ pub struct HybridSearchResult {
     pub score: f64,
     pub vector_rank: Option<usize>,
     pub keyword_rank: Option<usize>,
+    pub quality_score: f32,
 }
 
 pub struct HybridSearcher<'a> {
@@ -106,6 +107,7 @@ impl<'a> HybridSearcher<'a> {
                 score: r.score as f64,
                 vector_rank: Some(i + 1),
                 keyword_rank: None,
+                quality_score: r.quality_score,
             })
             .collect())
     }
@@ -123,6 +125,7 @@ impl<'a> HybridSearcher<'a> {
                 score: -r.rank, // BM25 returns negative scores (lower is better)
                 vector_rank: None,
                 keyword_rank: Some(i + 1),
+                quality_score: r.quality_score,
             })
             .collect())
     }
@@ -148,68 +151,110 @@ impl<'a> HybridSearcher<'a> {
         // Track RRF scores and metadata by URL
         let mut url_scores: HashMap<String, RrfEntry> = HashMap::new();
 
-        // Process vector results
-        for (rank, result) in vector_results.iter().enumerate() {
+        // 5a. Apply chunk position bias and re-rank vector results
+        let mut position_adjusted: Vec<(usize, &VectorSearchResult, f64)> = vector_results
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                // Position decay: chunk 0 = 1.0, chunk 50 ≈ 0.91
+                let position_factor = 1.0 / (1.0 + 0.002 * r.chunk_index as f64);
+                let adjusted_score = r.score as f64 * position_factor;
+                (i, r, adjusted_score)
+            })
+            .collect();
+
+        // Sort by position-adjusted score descending
+        position_adjusted.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap());
+
+        // Process re-ranked vector results — use best (max) chunk score per URL, not sum
+        for (rank, (_orig_idx, result, _adj_score)) in position_adjusted.iter().enumerate() {
             let rrf_score = 1.0 / (RRF_K + (rank + 1) as f64);
 
             url_scores
                 .entry(result.url.clone())
                 .and_modify(|entry| {
-                    entry.rrf_score += rrf_score;
-                    entry.vector_rank = Some(rank + 1);
-                    // Prefer vector snippet if we don't have one
-                    if entry.snippet.is_empty() {
-                        entry.snippet = truncate_snippet(&result.chunk_text, 200);
+                    if rrf_score > entry.rrf_vector {
+                        entry.rrf_vector = rrf_score;
+                        entry.vector_rank = Some(rank + 1);
+                        // Use snippet from best-ranked chunk
+                        if entry.keyword_rank.is_none() {
+                            entry.snippet = truncate_snippet(&result.chunk_text, 200);
+                        }
+                    }
+                    // Take max quality score
+                    if result.quality_score > entry.quality_score {
+                        entry.quality_score = result.quality_score;
                     }
                 })
                 .or_insert(RrfEntry {
                     url: result.url.clone(),
                     title: result.title.clone(),
                     snippet: truncate_snippet(&result.chunk_text, 200),
-                    rrf_score,
+                    rrf_vector: rrf_score,
+                    rrf_keyword: 0.0,
                     vector_rank: Some(rank + 1),
                     keyword_rank: None,
+                    quality_score: result.quality_score,
                 });
         }
 
-        // Process keyword results
+        // Process keyword results — one score per URL (FTS already deduplicates by page)
         for (rank, result) in keyword_results.iter().enumerate() {
             let rrf_score = 1.0 / (RRF_K + (rank + 1) as f64);
 
             url_scores
                 .entry(result.url.clone())
                 .and_modify(|entry| {
-                    entry.rrf_score += rrf_score;
-                    entry.keyword_rank = Some(rank + 1);
-                    // Prefer keyword snippet (has highlighting)
-                    if !result.snippet.is_empty() {
-                        entry.snippet = result.snippet.clone();
+                    if rrf_score > entry.rrf_keyword {
+                        entry.rrf_keyword = rrf_score;
+                        entry.keyword_rank = Some(rank + 1);
+                        // Prefer keyword snippet (has highlighting)
+                        if !result.snippet.is_empty() {
+                            entry.snippet = result.snippet.clone();
+                        }
+                    }
+                    // Take max quality score
+                    if result.quality_score > entry.quality_score {
+                        entry.quality_score = result.quality_score;
                     }
                 })
                 .or_insert(RrfEntry {
                     url: result.url.clone(),
                     title: result.title.clone(),
                     snippet: result.snippet.clone(),
-                    rrf_score,
+                    rrf_vector: 0.0,
+                    rrf_keyword: rrf_score,
                     vector_rank: None,
                     keyword_rank: Some(rank + 1),
+                    quality_score: result.quality_score,
                 });
         }
 
-        // Sort by RRF score (descending)
+        // 5b. Sort by quality-weighted combined RRF score (descending)
         let mut results: Vec<_> = url_scores.into_values().collect();
-        results.sort_by(|a, b| b.rrf_score.partial_cmp(&a.rrf_score).unwrap());
+        results.sort_by(|a, b| {
+            let quality_boost_a = 0.5 + a.quality_score as f64;
+            let quality_boost_b = 0.5 + b.quality_score as f64;
+            let score_a = (a.rrf_vector + a.rrf_keyword) * quality_boost_a;
+            let score_b = (b.rrf_vector + b.rrf_keyword) * quality_boost_b;
+            score_b.partial_cmp(&score_a).unwrap()
+        });
 
         // Convert to HybridSearchResult
         results
             .into_iter()
-            .map(|entry| HybridSearchResult {
-                url: entry.url,
-                title: entry.title,
-                snippet: entry.snippet,
-                score: entry.rrf_score,
-                vector_rank: entry.vector_rank,
-                keyword_rank: entry.keyword_rank,
+            .map(|entry| {
+                let quality_boost = 0.5 + entry.quality_score as f64;
+                let final_score = (entry.rrf_vector + entry.rrf_keyword) * quality_boost;
+                HybridSearchResult {
+                    url: entry.url,
+                    title: entry.title,
+                    snippet: entry.snippet,
+                    score: final_score,
+                    vector_rank: entry.vector_rank,
+                    keyword_rank: entry.keyword_rank,
+                    quality_score: entry.quality_score,
+                }
             })
             .collect()
     }
@@ -219,9 +264,11 @@ struct RrfEntry {
     url: String,
     title: String,
     snippet: String,
-    rrf_score: f64,
+    rrf_vector: f64,
+    rrf_keyword: f64,
     vector_rank: Option<usize>,
     keyword_rank: Option<usize>,
+    quality_score: f32,
 }
 
 fn truncate_snippet(text: &str, max_len: usize) -> String {

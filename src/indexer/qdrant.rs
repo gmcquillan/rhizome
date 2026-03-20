@@ -23,6 +23,7 @@ pub struct IndexedChunk {
     pub chunk_text: String,
     pub chunk_index: usize,
     pub page_id: Uuid,
+    pub quality_score: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -33,6 +34,7 @@ pub struct SearchResult {
     pub chunk_text: String,
     pub chunk_index: usize,
     pub score: f32,
+    pub quality_score: f32,
 }
 
 impl QdrantClient {
@@ -94,6 +96,7 @@ impl QdrantClient {
                     ("chunk_text".to_string(), chunk.chunk_text.clone().into()),
                     ("chunk_index".to_string(), (chunk.chunk_index as i64).into()),
                     ("page_id".to_string(), chunk.page_id.to_string().into()),
+                    ("quality_score".to_string(), (chunk.quality_score as f64).into()),
                 ]
                 .into_iter()
                 .collect();
@@ -133,6 +136,7 @@ impl QdrantClient {
                     chunk_text: get_string_payload(&payload, "chunk_text"),
                     chunk_index: get_int_payload(&payload, "chunk_index") as usize,
                     score: point.score,
+                    quality_score: get_double_payload(&payload, "quality_score") as f32,
                 }
             })
             .collect();
@@ -236,6 +240,17 @@ fn get_string_payload(
         .unwrap_or_default()
 }
 
+fn get_double_payload(payload: &HashMap<String, qdrant_client::qdrant::Value>, key: &str) -> f64 {
+    payload
+        .get(key)
+        .and_then(|v| v.kind.as_ref())
+        .map(|kind| match kind {
+            qdrant_client::qdrant::value::Kind::DoubleValue(d) => *d,
+            _ => 0.5,
+        })
+        .unwrap_or(0.5)
+}
+
 fn get_int_payload(payload: &HashMap<String, qdrant_client::qdrant::Value>, key: &str) -> i64 {
     payload
         .get(key)
@@ -265,6 +280,7 @@ mod tests {
             chunk_text: "Some content".to_string(),
             chunk_index: 0,
             page_id: Uuid::new_v4(),
+            quality_score: 0.75,
         };
 
         assert_eq!(chunk.url, "https://example.com");
@@ -280,6 +296,7 @@ mod tests {
             chunk_text: "Content".to_string(),
             chunk_index: 0,
             score: 0.95,
+            quality_score: 0.8,
         };
 
         assert!(result.score > 0.9);

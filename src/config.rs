@@ -213,4 +213,8 @@ impl Config {
     pub fn index_db_path() -> PathBuf {
         Self::data_dir().join("index.db")
     }
+
+    pub fn seeds_db_path() -> PathBuf {
+        Self::data_dir().join("seeds.db")
+    }
 }

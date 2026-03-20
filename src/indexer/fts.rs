@@ -11,7 +11,10 @@ pub struct FtsDocument {
     pub page_id: Uuid,
     pub url: String,
     pub title: String,
+    pub description: String,
     pub content: String,
+    pub quality_score: f32,
+    pub heading_count: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -21,6 +24,7 @@ pub struct FtsSearchResult {
     pub title: String,
     pub snippet: String,
     pub rank: f64,
+    pub quality_score: f32,
 }
 
 impl FtsIndex {
@@ -31,6 +35,41 @@ impl FtsIndex {
     }
 
     fn init_schema(&self) -> Result<()> {
+        // Create schema_version table
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL);",
+        )?;
+
+        let version: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(version), 0) FROM schema_version",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+
+        if version < 1 {
+            self.init_schema_v1()?;
+            self.conn
+                .execute("INSERT INTO schema_version (version) VALUES (1)", [])?;
+        }
+
+        if version < 2 {
+            self.migrate_v1_to_v2()?;
+            if version >= 1 {
+                self.conn
+                    .execute("UPDATE schema_version SET version = 2", [])?;
+            } else {
+                self.conn
+                    .execute("INSERT INTO schema_version (version) VALUES (2)", [])?;
+            }
+        }
+
+        Ok(())
+    }
+
+    fn init_schema_v1(&self) -> Result<()> {
         self.conn.execute_batch(
             r#"
             -- Main pages table for metadata
@@ -46,34 +85,64 @@ impl FtsIndex {
 
             CREATE INDEX IF NOT EXISTS idx_pages_url ON pages(url);
             CREATE INDEX IF NOT EXISTS idx_pages_content_hash ON pages(content_hash);
+            "#,
+        )?;
+        Ok(())
+    }
 
-            -- FTS5 virtual table for full-text search
+    fn migrate_v1_to_v2(&self) -> Result<()> {
+        // Add new columns (ignore errors if they already exist)
+        let _ = self
+            .conn
+            .execute("ALTER TABLE pages ADD COLUMN description TEXT NOT NULL DEFAULT ''", []);
+        let _ = self
+            .conn
+            .execute("ALTER TABLE pages ADD COLUMN quality_score REAL NOT NULL DEFAULT 0.5", []);
+        let _ = self
+            .conn
+            .execute("ALTER TABLE pages ADD COLUMN heading_count INTEGER NOT NULL DEFAULT 0", []);
+
+        // Drop old FTS table and triggers, recreate with description column
+        self.conn.execute_batch(
+            r#"
+            DROP TRIGGER IF EXISTS pages_ai;
+            DROP TRIGGER IF EXISTS pages_ad;
+            DROP TRIGGER IF EXISTS pages_au;
+            DROP TABLE IF EXISTS pages_fts;
+
             CREATE VIRTUAL TABLE IF NOT EXISTS pages_fts USING fts5(
                 url,
                 title,
+                description,
                 content,
                 content='pages',
                 content_rowid='rowid',
                 tokenize='porter unicode61'
             );
 
-            -- Triggers to keep FTS in sync
             CREATE TRIGGER IF NOT EXISTS pages_ai AFTER INSERT ON pages BEGIN
-                INSERT INTO pages_fts(rowid, url, title, content)
-                VALUES (NEW.rowid, NEW.url, NEW.title, NEW.content);
+                INSERT INTO pages_fts(rowid, url, title, description, content)
+                VALUES (NEW.rowid, NEW.url, NEW.title, NEW.description, NEW.content);
             END;
 
             CREATE TRIGGER IF NOT EXISTS pages_ad AFTER DELETE ON pages BEGIN
-                INSERT INTO pages_fts(pages_fts, rowid, url, title, content)
-                VALUES ('delete', OLD.rowid, OLD.url, OLD.title, OLD.content);
+                INSERT INTO pages_fts(pages_fts, rowid, url, title, description, content)
+                VALUES ('delete', OLD.rowid, OLD.url, OLD.title, OLD.description, OLD.content);
             END;
 
             CREATE TRIGGER IF NOT EXISTS pages_au AFTER UPDATE ON pages BEGIN
-                INSERT INTO pages_fts(pages_fts, rowid, url, title, content)
-                VALUES ('delete', OLD.rowid, OLD.url, OLD.title, OLD.content);
-                INSERT INTO pages_fts(rowid, url, title, content)
-                VALUES (NEW.rowid, NEW.url, NEW.title, NEW.content);
+                INSERT INTO pages_fts(pages_fts, rowid, url, title, description, content)
+                VALUES ('delete', OLD.rowid, OLD.url, OLD.title, OLD.description, OLD.content);
+                INSERT INTO pages_fts(rowid, url, title, description, content)
+                VALUES (NEW.rowid, NEW.url, NEW.title, NEW.description, NEW.content);
             END;
+            "#,
+        )?;
+
+        // Rebuild FTS index from existing pages data
+        self.conn.execute_batch(
+            r#"
+            INSERT INTO pages_fts(pages_fts) VALUES('rebuild');
             "#,
         )?;
 
@@ -83,12 +152,15 @@ impl FtsIndex {
     pub fn index_document(&self, doc: &FtsDocument, content_hash: &str) -> Result<()> {
         self.conn.execute(
             r#"
-            INSERT INTO pages (page_id, url, title, content, content_hash)
-            VALUES (?1, ?2, ?3, ?4, ?5)
+            INSERT INTO pages (page_id, url, title, description, content, quality_score, heading_count, content_hash)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
             ON CONFLICT(url) DO UPDATE SET
                 page_id = excluded.page_id,
                 title = excluded.title,
+                description = excluded.description,
                 content = excluded.content,
+                quality_score = excluded.quality_score,
+                heading_count = excluded.heading_count,
                 content_hash = excluded.content_hash,
                 updated_at = datetime('now')
             "#,
@@ -96,7 +168,10 @@ impl FtsIndex {
                 doc.page_id.to_string(),
                 doc.url,
                 doc.title,
+                doc.description,
                 doc.content,
+                doc.quality_score as f64,
+                doc.heading_count as i64,
                 content_hash,
             ],
         )?;
@@ -114,8 +189,9 @@ impl FtsIndex {
                 p.page_id,
                 p.url,
                 p.title,
-                snippet(pages_fts, 2, '<mark>', '</mark>', '...', 32) as snippet,
-                bm25(pages_fts, 1.0, 2.0, 1.0) as rank
+                snippet(pages_fts, 3, '<mark>', '</mark>', '...', 32) as snippet,
+                bm25(pages_fts, 1.0, 2.0, 3.0, 1.0) as rank,
+                p.quality_score
             FROM pages_fts
             JOIN pages p ON pages_fts.rowid = p.rowid
             WHERE pages_fts MATCH ?1
@@ -131,6 +207,7 @@ impl FtsIndex {
                 title: row.get(2)?,
                 snippet: row.get(3)?,
                 rank: row.get(4)?,
+                quality_score: row.get::<_, f64>(5).unwrap_or(0.5) as f32,
             })
         })?;
 
@@ -138,16 +215,19 @@ impl FtsIndex {
     }
 
     pub fn get_document(&self, url: &str) -> Result<Option<FtsDocument>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT page_id, url, title, content FROM pages WHERE url = ?1")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT page_id, url, title, description, content, quality_score, heading_count FROM pages WHERE url = ?1",
+        )?;
 
         let result = stmt.query_row(params![url], |row| {
             Ok(FtsDocument {
                 page_id: row.get::<_, String>(0)?.parse().unwrap_or(Uuid::nil()),
                 url: row.get(1)?,
                 title: row.get(2)?,
-                content: row.get(3)?,
+                description: row.get(3)?,
+                content: row.get(4)?,
+                quality_score: row.get::<_, f64>(5).unwrap_or(0.5) as f32,
+                heading_count: row.get::<_, i64>(6).unwrap_or(0) as usize,
             })
         });
 
@@ -285,7 +365,10 @@ mod tests {
             page_id: Uuid::new_v4(),
             url: "https://example.com/test".to_string(),
             title: "Test Page".to_string(),
+            description: String::new(),
             content: "This is some test content about Rust programming.".to_string(),
+            quality_score: 0.5,
+            heading_count: 0,
         };
 
         index.index_document(&doc, "hash123").unwrap();
@@ -304,6 +387,9 @@ mod tests {
             url: "https://example.com/test".to_string(),
             title: "Test Page".to_string(),
             content: "Content about Python.".to_string(),
+            description: String::new(),
+            quality_score: 0.5,
+            heading_count: 0,
         };
 
         index.index_document(&doc, "hash123").unwrap();
@@ -322,7 +408,10 @@ mod tests {
             page_id,
             url: "https://example.com/test".to_string(),
             title: "Original Title".to_string(),
+            description: String::new(),
             content: "Original content".to_string(),
+            quality_score: 0.5,
+            heading_count: 0,
         };
 
         index.index_document(&doc1, "hash1").unwrap();
@@ -331,7 +420,10 @@ mod tests {
             page_id,
             url: "https://example.com/test".to_string(),
             title: "Updated Title".to_string(),
+            description: String::new(),
             content: "Updated content about Rust".to_string(),
+            quality_score: 0.5,
+            heading_count: 0,
         };
 
         index.index_document(&doc2, "hash2").unwrap();
@@ -354,7 +446,10 @@ mod tests {
             page_id: Uuid::new_v4(),
             url: "https://example.com/test".to_string(),
             title: "Test".to_string(),
+            description: String::new(),
             content: "Test content".to_string(),
+            quality_score: 0.5,
+            heading_count: 0,
         };
 
         index.index_document(&doc, "hash").unwrap();
@@ -383,6 +478,9 @@ mod tests {
             url: "https://example.com/test".to_string(),
             title: "Test".to_string(),
             content: "Content".to_string(),
+            description: String::new(),
+            quality_score: 0.5,
+            heading_count: 0,
         };
 
         index.index_document(&doc, "hash123").unwrap();
@@ -400,7 +498,10 @@ mod tests {
             page_id: Uuid::new_v4(),
             url: "https://example.com/test".to_string(),
             title: "Test".to_string(),
+            description: String::new(),
             content: "Some content".to_string(),
+            quality_score: 0.5,
+            heading_count: 0,
         };
 
         index.index_document(&doc, "hash").unwrap();
@@ -424,7 +525,10 @@ mod tests {
                 page_id: Uuid::new_v4(),
                 url: url.to_string(),
                 title: title.to_string(),
+                description: String::new(),
                 content: content.to_string(),
+                quality_score: 0.5,
+                heading_count: 0,
             };
             index
                 .index_document(&doc, &format!("hash_{}", url))
@@ -447,7 +551,10 @@ mod tests {
                 page_id: Uuid::new_v4(),
                 url: format!("https://example.com/{}", i),
                 title: format!("Page {}", i),
+                description: String::new(),
                 content: format!("Content {}", i),
+                quality_score: 0.5,
+                heading_count: 0,
             };
             index.index_document(&doc, &format!("hash_{}", i)).unwrap();
         }

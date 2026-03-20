@@ -6,6 +6,9 @@ pub struct ExtractedContent {
     pub description: Option<String>,
     pub content: String,
     pub headings: Vec<String>,
+    pub quality_score: f32,
+    pub link_count: usize,
+    pub paragraph_count: usize,
 }
 
 /// Tags that should have a double newline (paragraph break) after them
@@ -35,6 +38,8 @@ pub struct TextExtractor {
     heading_selectors: Vec<Selector>,
     content_selectors: Vec<Selector>,
     boilerplate_selectors: Vec<Selector>,
+    link_selector: Selector,
+    paragraph_selector: Selector,
 }
 
 impl TextExtractor {
@@ -77,6 +82,8 @@ impl TextExtractor {
                 Selector::parse("style").unwrap(),
                 Selector::parse("noscript").unwrap(),
             ],
+            link_selector: Selector::parse("a").unwrap(),
+            paragraph_selector: Selector::parse("p").unwrap(),
         }
     }
 
@@ -111,12 +118,111 @@ impl TextExtractor {
         // Extract main content
         let content = self.extract_content(&document);
 
+        // Count content elements for quality scoring
+        let (link_count, paragraph_count) = self.count_content_elements(&document);
+
+        // Compute quality score
+        let quality_score = Self::compute_quality_score(
+            content.len(),
+            link_count,
+            &headings,
+            paragraph_count,
+        );
+
         ExtractedContent {
             title,
             description,
             content,
             headings,
+            quality_score,
+            link_count,
+            paragraph_count,
         }
+    }
+
+    /// Count <a> and <p> elements within the content root.
+    fn count_content_elements(&self, document: &Html) -> (usize, usize) {
+        // Find the content root (same logic as extract_content)
+        let content_root: Option<scraper::ElementRef> = self
+            .content_selectors
+            .iter()
+            .flat_map(|sel| document.select(sel))
+            .next()
+            .or_else(|| {
+                Selector::parse("body")
+                    .ok()
+                    .and_then(|sel| document.select(&sel).next())
+            });
+
+        match content_root {
+            Some(root) => {
+                let links = root.select(&self.link_selector).count();
+                let paragraphs = root.select(&self.paragraph_selector).count();
+                (links, paragraphs)
+            }
+            None => (0, 0),
+        }
+    }
+
+    /// Compute a quality score from 0.0 to 1.0 based on content signals.
+    fn compute_quality_score(
+        content_len: usize,
+        link_count: usize,
+        headings: &[String],
+        paragraph_count: usize,
+    ) -> f32 {
+        let len = content_len as f64;
+
+        // Length score (weight 0.35): rewards substantive content, diminishing returns
+        let length_score = 1.0 - (-len / 2000.0).exp();
+
+        // Link density score (weight 0.30): links per 1000 chars
+        // No content = no signal, treat as neutral-low
+        let link_density = if len > 0.0 {
+            (link_count as f64) / (len / 1000.0)
+        } else {
+            20.0 // No content means no useful text, penalize
+        };
+        let link_density_score = if link_density <= 5.0 {
+            1.0
+        } else if link_density <= 20.0 {
+            1.0 - (link_density - 5.0) / 15.0
+        } else {
+            0.0
+        };
+
+        // Heading score (weight 0.15): 1-10 headings is ideal
+        let heading_count = headings.len();
+        let heading_score = if heading_count == 0 {
+            0.3
+        } else if heading_count <= 10 {
+            1.0
+        } else {
+            // Decay for excessive headings
+            (10.0 / heading_count as f64).min(1.0)
+        };
+
+        // Paragraph score (weight 0.20): paragraphs per 1000 chars
+        let para_density = if len > 0.0 {
+            (paragraph_count as f64) / (len / 1000.0)
+        } else {
+            0.0
+        };
+        let paragraph_score = if (0.5..=8.0).contains(&para_density) {
+            1.0
+        } else if para_density < 0.5 {
+            (para_density / 0.5).min(1.0)
+        } else {
+            // para_density > 8.0
+            (8.0 / para_density).min(1.0)
+        };
+
+        let combined = 0.35 * length_score
+            + 0.30 * link_density_score
+            + 0.15 * heading_score
+            + 0.20 * paragraph_score;
+
+        combined as f32
     }
 
     fn extract_content(&self, document: &Html) -> String {
@@ -373,6 +479,53 @@ mod tests {
             "Expected code preserved, got: {}",
             result.content
         );
+    }
+
+    #[test]
+    fn test_quality_score_good_article() {
+        let html = concat!(
+            "<html><body><article>",
+            "<h1>Climate Change</h1>",
+            "<h2>Introduction</h2>",
+            "<p>This is a substantive article about climate change with real content. ",
+            "It contains multiple paragraphs of prose discussing important topics.</p>",
+            "<p>The second paragraph continues the discussion with more detail about ",
+            "renewable energy sources and their impact on the environment.</p>",
+            "<p>A third paragraph adds depth to the article with analysis and data.</p>",
+            "<h2>Conclusion</h2>",
+            "<p>In conclusion, this article demonstrates good content quality.</p>",
+            "</article></body></html>"
+        );
+        let extractor = TextExtractor::new();
+        let content = extractor.extract(html);
+        assert!(
+            content.quality_score > 0.5,
+            "Good article should score > 0.5, got {}",
+            content.quality_score
+        );
+    }
+
+    #[test]
+    fn test_quality_score_link_dump() {
+        // Simulate a listing page with many links and little prose
+        let mut html = String::from("<html><body><article>");
+        for i in 0..50 {
+            html.push_str(&format!("<a href='/page/{}'>Link {}</a> ", i, i));
+        }
+        html.push_str("</article></body></html>");
+        let extractor = TextExtractor::new();
+        let content = extractor.extract(&html);
+        assert!(
+            content.quality_score < 0.5,
+            "Link dump should score < 0.5, got {}",
+            content.quality_score
+        );
+    }
+
+    #[test]
+    fn test_quality_score_empty_content() {
+        let score = TextExtractor::compute_quality_score(0, 0, &[], 0);
+        assert!(score < 0.2, "Empty content should score very low, got {}", score);
     }
 
     #[test]

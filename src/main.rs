@@ -1,9 +1,10 @@
-use anyhow::Result;
+use anyhow::{bail, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use rhizome::config::Config;
 use rhizome::crawler::{CrawlEngine, CrawlOptions, DomainScope};
 use rhizome::indexer::{IndexEngine, SearchMode};
 use rhizome::mcp::McpServer;
+use rhizome::seedlist::SeedlistManager;
 use tracing::{info, Level};
 use tracing_subscriber::FmtSubscriber;
 
@@ -21,8 +22,11 @@ enum Commands {
     /// Start or manage crawling jobs
     Crawl {
         /// Seed URLs to start crawling from
-        #[arg(required = true)]
         urls: Vec<String>,
+
+        /// Use a seed profile instead of inline URLs
+        #[arg(long)]
+        profile: Option<String>,
 
         /// Maximum crawl depth from seed URLs
         #[arg(short, long, default_value = "3")]
@@ -53,6 +57,12 @@ enum Commands {
         concurrency: usize,
     },
 
+    /// Manage seed profiles for repeatable crawls
+    Seed {
+        #[command(subcommand)]
+        action: SeedAction,
+    },
+
     /// Process crawled pages into searchable index
     Index {
         /// Enable verbose output
@@ -76,6 +86,10 @@ enum Commands {
         /// Enable verbose output
         #[arg(short, long)]
         verbose: bool,
+
+        /// Promote result URLs to a seed profile
+        #[arg(long)]
+        promote: Option<String>,
     },
 
     /// Run MCP server for AI assistant integration
@@ -176,6 +190,53 @@ enum ResetTarget {
     Index,
 }
 
+#[derive(Subcommand)]
+enum SeedAction {
+    /// Add seed URLs to a profile (creates profile if needed)
+    Add {
+        /// Profile name
+        profile: String,
+        /// URLs to add
+        #[arg(required = true)]
+        urls: Vec<String>,
+    },
+    /// Remove seed URLs from a profile
+    Remove {
+        /// Profile name
+        profile: String,
+        /// URLs to remove
+        #[arg(required = true)]
+        urls: Vec<String>,
+    },
+    /// List all profiles, or seeds in a specific profile
+    List {
+        /// Profile name (optional)
+        profile: Option<String>,
+    },
+    /// Delete a profile and all its seeds
+    DeleteProfile {
+        /// Profile name
+        profile: String,
+    },
+    /// Show or update profile settings
+    Config {
+        /// Profile name
+        profile: String,
+        /// Maximum crawl depth
+        #[arg(long)]
+        depth: Option<u32>,
+        /// Domain scope
+        #[arg(long, value_enum)]
+        scope: Option<ScopeArg>,
+        /// Requests per second rate limit
+        #[arg(long)]
+        rate_limit: Option<f64>,
+        /// Maximum concurrent requests
+        #[arg(long)]
+        concurrency: Option<usize>,
+    },
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -183,6 +244,7 @@ async fn main() -> Result<()> {
     match cli.command {
         Commands::Crawl {
             urls,
+            profile,
             depth,
             rate_limit,
             scope,
@@ -202,17 +264,40 @@ async fn main() -> Result<()> {
             // Load config
             let mut config = Config::load()?;
 
-            // Override with CLI arguments
-            config.crawler.max_depth = depth;
-            config.crawler.rate_limit = rate_limit;
+            // Resolve effective URLs and settings from profile or CLI args
+            let (effective_urls, effective_depth, effective_scope, effective_rate_limit, effective_concurrency) =
+                if let Some(ref profile_name) = profile {
+                    let seeds_db_path = Config::seeds_db_path();
+                    if !seeds_db_path.exists() {
+                        bail!("No seeds database found. Run 'rhizome seed add' first.");
+                    }
+                    let conn = rhizome::db::init_seeds_db(&seeds_db_path)?;
+                    let mgr = SeedlistManager::new(conn);
+                    let (prof, seed_urls) = mgr
+                        .get_profile_with_seeds(profile_name)?
+                        .ok_or_else(|| anyhow::anyhow!("Profile '{}' not found", profile_name))?;
+                    if seed_urls.is_empty() {
+                        bail!("Profile '{}' has no seed URLs", profile_name);
+                    }
+                    let ds: DomainScope = prof.domain_scope()?;
+                    (seed_urls, prof.depth, ds, prof.rate_limit, prof.concurrency)
+                } else if urls.is_empty() {
+                    bail!("Provide seed URLs or use --profile <name>");
+                } else {
+                    (urls, depth, scope.into(), rate_limit, concurrency)
+                };
+
+            // Override config with effective settings
+            config.crawler.max_depth = effective_depth;
+            config.crawler.rate_limit = effective_rate_limit;
             if let Some(ua) = user_agent {
                 config.crawler.user_agent = ua;
             }
-            config.crawler.max_concurrent = concurrency;
+            config.crawler.max_concurrent = effective_concurrency;
 
             let options = CrawlOptions {
-                max_depth: depth,
-                domain_scope: scope.into(),
+                max_depth: effective_depth,
+                domain_scope: effective_scope,
                 respect_noindex: !ignore_noindex,
             };
 
@@ -221,9 +306,9 @@ async fn main() -> Result<()> {
             info!("User-Agent: {}", config.crawler.user_agent);
 
             // Create and run crawler
-            let engine = CrawlEngine::new(config.crawler, options, &urls, &data_dir)?;
+            let engine = CrawlEngine::new(config.crawler, options, &effective_urls, &data_dir)?;
 
-            engine.add_seeds(&urls).await?;
+            engine.add_seeds(&effective_urls).await?;
 
             // Handle Ctrl+C gracefully
             ctrlc::set_handler(move || {
@@ -285,6 +370,7 @@ async fn main() -> Result<()> {
             limit,
             mode,
             verbose,
+            promote,
         } => {
             // Setup logging
             let level = if verbose { Level::DEBUG } else { Level::WARN };
@@ -327,8 +413,20 @@ async fn main() -> Result<()> {
                 } else if let Some(kr) = result.keyword_rank {
                     println!("   Keyword rank: {}", kr);
                 }
+                if verbose {
+                    println!("   Quality: {:.2}", result.quality_score);
+                }
                 println!("   {}", result.snippet);
                 println!();
+            }
+
+            if let Some(ref profile_name) = promote {
+                let source_urls: Vec<String> = results.iter().map(|r| r.url.clone()).collect();
+                let seeds_db_path = Config::seeds_db_path();
+                let conn = rhizome::db::init_seeds_db(&seeds_db_path)?;
+                let mgr = SeedlistManager::new(conn);
+                let count = mgr.add_seeds(profile_name, &source_urls)?;
+                println!("Promoted {} URL(s) to seed profile '{}'", count, profile_name);
             }
         }
 
@@ -564,6 +662,87 @@ async fn main() -> Result<()> {
                     }
 
                     println!("Done. Run 'rhizome index' to re-index from crawl data.");
+                }
+            }
+        }
+
+        Commands::Seed { action } => {
+            let seeds_db_path = Config::seeds_db_path();
+            let conn = rhizome::db::init_seeds_db(&seeds_db_path)?;
+            let mgr = SeedlistManager::new(conn);
+
+            match action {
+                SeedAction::Add { profile, urls } => {
+                    let count = mgr.add_seeds(&profile, &urls)?;
+                    println!("Added {} URL(s) to profile '{}'", count, profile);
+                }
+                SeedAction::Remove { profile, urls } => {
+                    let count = mgr.remove_seeds(&profile, &urls)?;
+                    println!("Removed {} URL(s) from profile '{}'", count, profile);
+                }
+                SeedAction::List { profile } => {
+                    if let Some(name) = profile {
+                        let seeds = mgr.list_seeds(&name)?;
+                        if seeds.is_empty() {
+                            println!("No seeds in profile '{}'", name);
+                        } else {
+                            println!("Seeds in profile '{}' ({}):\n", name, seeds.len());
+                            for seed in &seeds {
+                                println!("  {}", seed.url);
+                            }
+                        }
+                    } else {
+                        let profiles = mgr.list_profiles()?;
+                        if profiles.is_empty() {
+                            println!("No profiles found.");
+                        } else {
+                            println!("Profiles:\n");
+                            for p in &profiles {
+                                println!("  {} (depth={}, scope={}, rate_limit={}, concurrency={})",
+                                    p.name, p.depth, p.scope, p.rate_limit, p.concurrency);
+                            }
+                        }
+                    }
+                }
+                SeedAction::DeleteProfile { profile } => {
+                    if mgr.delete_profile(&profile)? {
+                        println!("Deleted profile '{}'", profile);
+                    } else {
+                        println!("Profile '{}' not found", profile);
+                    }
+                }
+                SeedAction::Config {
+                    profile,
+                    depth,
+                    scope,
+                    rate_limit,
+                    concurrency,
+                } => {
+                    let scope_str = scope.map(|s| match s {
+                        ScopeArg::SameHost => "same-host",
+                        ScopeArg::SameDomain => "same-domain",
+                        ScopeArg::Any => "any",
+                    });
+
+                    // If no flags provided, show current config
+                    if depth.is_none() && scope_str.is_none() && rate_limit.is_none() && concurrency.is_none() {
+                        match mgr.get_profile(&profile)? {
+                            Some(p) => {
+                                println!("Profile '{}' settings:\n", p.name);
+                                println!("  depth:       {}", p.depth);
+                                println!("  scope:       {}", p.scope);
+                                println!("  rate_limit:  {}", p.rate_limit);
+                                println!("  concurrency: {}", p.concurrency);
+                                println!("  created_at:  {}", p.created_at);
+                                println!("  updated_at:  {}", p.updated_at);
+                            }
+                            None => println!("Profile '{}' not found", profile),
+                        }
+                    } else if mgr.update_profile_config(&profile, depth, scope_str, rate_limit, concurrency)? {
+                        println!("Updated profile '{}'", profile);
+                    } else {
+                        println!("Profile '{}' not found", profile);
+                    }
                 }
             }
         }

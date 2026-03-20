@@ -4,8 +4,10 @@
 //! to AI assistants via JSON-RPC over stdio.
 
 use crate::config::{Config, IndexConfig};
+use crate::db;
 use crate::indexer::{IndexEngine, SearchMode};
 use crate::mcp::protocol::*;
+use crate::seedlist::SeedlistManager;
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
@@ -234,6 +236,24 @@ impl McpServer {
                     "required": []
                 }),
             },
+            Tool {
+                name: "add_seed".to_string(),
+                description: "Add a URL to a seed profile for future crawling. Creates the profile if it doesn't exist.".to_string(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "url": {
+                            "type": "string",
+                            "description": "The URL to add to the seed profile"
+                        },
+                        "profile": {
+                            "type": "string",
+                            "description": "The seed profile name to add the URL to"
+                        }
+                    },
+                    "required": ["url", "profile"]
+                }),
+            },
         ];
 
         let result = ToolsListResult { tools };
@@ -249,6 +269,7 @@ impl McpServer {
         let result = match call_params.name.as_str() {
             "search" => self.tool_search(call_params.arguments).await,
             "get_stats" => self.tool_get_stats().await,
+            "add_seed" => self.tool_add_seed(call_params.arguments),
             _ => Err(anyhow!("Unknown tool: {}", call_params.name)),
         };
 
@@ -324,16 +345,47 @@ impl McpServer {
 
         for (i, result) in results.iter().enumerate() {
             output.push_str(&format!(
-                "{}. {}\n   URL: {}\n   Score: {:.4}\n   {}\n\n",
+                "{}. {}\n   URL: {}\n   Score: {:.4}  Quality: {:.2}\n   {}\n\n",
                 i + 1,
                 result.title,
                 result.url,
                 result.score,
+                result.quality_score,
                 result.snippet
             ));
         }
 
         Ok(vec![ToolContent::text(output)])
+    }
+
+    fn tool_add_seed(&self, args: Option<Value>) -> Result<Vec<ToolContent>> {
+        let args = args.unwrap_or(json!({}));
+
+        let url = args
+            .get("url")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("Missing required parameter: url"))?;
+
+        let profile = args
+            .get("profile")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("Missing required parameter: profile"))?;
+
+        let seeds_db_path = Config::seeds_db_path();
+        let conn = db::init_seeds_db(&seeds_db_path)?;
+        let mgr = SeedlistManager::new(conn);
+
+        let urls = vec![url.to_string()];
+        let count = mgr.add_seeds(profile, &urls)?;
+
+        let msg = if count > 0 {
+            format!("Added '{}' to seed profile '{}'", url, profile)
+        } else {
+            format!("URL '{}' already exists in profile '{}'", url, profile)
+        };
+
+        info!("{}", msg);
+        Ok(vec![ToolContent::text(msg)])
     }
 
     async fn tool_get_stats(&mut self) -> Result<Vec<ToolContent>> {

@@ -167,12 +167,21 @@ impl IndexEngine {
             page_id,
             url: url.to_string(),
             title: extracted.title.clone(),
+            description: extracted.description.clone().unwrap_or_default(),
             content: extracted.content.clone(),
+            quality_score: extracted.quality_score,
+            heading_count: extracted.headings.len(),
         };
         self.fts.index_document(&fts_doc, content_hash)?;
 
+        // Prepend description to content before chunking so it enters chunk #0
+        let content_for_chunking = match extracted.description {
+            Some(ref desc) if !desc.is_empty() => format!("{}\n\n{}", desc, extracted.content),
+            _ => extracted.content.clone(),
+        };
+
         // Chunk content for vector embedding
-        let chunks = self.chunker.chunk(&extracted.content);
+        let chunks = self.chunker.chunk(&content_for_chunking);
 
         if chunks.is_empty() {
             return Ok(PageIndexStats { chunks: 0 });
@@ -188,6 +197,7 @@ impl IndexEngine {
                 chunk_text: chunk.text.clone(),
                 chunk_index: chunk.index,
                 page_id,
+                quality_score: extracted.quality_score,
             })
             .collect();
 
