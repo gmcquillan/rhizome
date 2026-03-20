@@ -15,6 +15,7 @@ pub struct FtsDocument {
     pub content: String,
     pub quality_score: f32,
     pub heading_count: usize,
+    pub content_simhash: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -25,6 +26,7 @@ pub struct FtsSearchResult {
     pub snippet: String,
     pub rank: f64,
     pub quality_score: f32,
+    pub content_simhash: u64,
 }
 
 impl FtsIndex {
@@ -66,6 +68,17 @@ impl FtsIndex {
             }
         }
 
+        if version < 3 {
+            self.migrate_v2_to_v3()?;
+            if version >= 1 {
+                self.conn
+                    .execute("UPDATE schema_version SET version = 3", [])?;
+            } else {
+                self.conn
+                    .execute("INSERT INTO schema_version (version) VALUES (3)", [])?;
+            }
+        }
+
         Ok(())
     }
 
@@ -87,6 +100,14 @@ impl FtsIndex {
             CREATE INDEX IF NOT EXISTS idx_pages_content_hash ON pages(content_hash);
             "#,
         )?;
+        Ok(())
+    }
+
+    fn migrate_v2_to_v3(&self) -> Result<()> {
+        let _ = self.conn.execute(
+            "ALTER TABLE pages ADD COLUMN content_simhash INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         Ok(())
     }
 
@@ -152,8 +173,8 @@ impl FtsIndex {
     pub fn index_document(&self, doc: &FtsDocument, content_hash: &str) -> Result<()> {
         self.conn.execute(
             r#"
-            INSERT INTO pages (page_id, url, title, description, content, quality_score, heading_count, content_hash)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            INSERT INTO pages (page_id, url, title, description, content, quality_score, heading_count, content_simhash, content_hash)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
             ON CONFLICT(url) DO UPDATE SET
                 page_id = excluded.page_id,
                 title = excluded.title,
@@ -161,6 +182,7 @@ impl FtsIndex {
                 content = excluded.content,
                 quality_score = excluded.quality_score,
                 heading_count = excluded.heading_count,
+                content_simhash = excluded.content_simhash,
                 content_hash = excluded.content_hash,
                 updated_at = datetime('now')
             "#,
@@ -172,6 +194,7 @@ impl FtsIndex {
                 doc.content,
                 doc.quality_score as f64,
                 doc.heading_count as i64,
+                doc.content_simhash as i64,
                 content_hash,
             ],
         )?;
@@ -191,7 +214,8 @@ impl FtsIndex {
                 p.title,
                 snippet(pages_fts, 3, '<mark>', '</mark>', '...', 32) as snippet,
                 bm25(pages_fts, 1.0, 2.0, 3.0, 1.0) as rank,
-                p.quality_score
+                p.quality_score,
+                p.content_simhash
             FROM pages_fts
             JOIN pages p ON pages_fts.rowid = p.rowid
             WHERE pages_fts MATCH ?1
@@ -208,6 +232,7 @@ impl FtsIndex {
                 snippet: row.get(3)?,
                 rank: row.get(4)?,
                 quality_score: row.get::<_, f64>(5).unwrap_or(0.5) as f32,
+                content_simhash: row.get::<_, i64>(6).unwrap_or(0) as u64,
             })
         })?;
 
@@ -216,7 +241,7 @@ impl FtsIndex {
 
     pub fn get_document(&self, url: &str) -> Result<Option<FtsDocument>> {
         let mut stmt = self.conn.prepare(
-            "SELECT page_id, url, title, description, content, quality_score, heading_count FROM pages WHERE url = ?1",
+            "SELECT page_id, url, title, description, content, quality_score, heading_count, content_simhash FROM pages WHERE url = ?1",
         )?;
 
         let result = stmt.query_row(params![url], |row| {
@@ -228,6 +253,7 @@ impl FtsIndex {
                 content: row.get(4)?,
                 quality_score: row.get::<_, f64>(5).unwrap_or(0.5) as f32,
                 heading_count: row.get::<_, i64>(6).unwrap_or(0) as usize,
+                content_simhash: row.get::<_, i64>(7).unwrap_or(0) as u64,
             })
         });
 
@@ -236,6 +262,17 @@ impl FtsIndex {
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Get all (url, content_simhash) pairs for deduplication.
+    pub fn get_all_simhashes(&self) -> Result<Vec<(String, u64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT url, content_simhash FROM pages"
+        )?;
+        let results = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
+        })?;
+        results.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
     /// Delete all documents matching a domain (URL substring match).
@@ -369,6 +406,7 @@ mod tests {
             content: "This is some test content about Rust programming.".to_string(),
             quality_score: 0.5,
             heading_count: 0,
+            content_simhash: 0,
         };
 
         index.index_document(&doc, "hash123").unwrap();
@@ -390,6 +428,7 @@ mod tests {
             description: String::new(),
             quality_score: 0.5,
             heading_count: 0,
+            content_simhash: 0,
         };
 
         index.index_document(&doc, "hash123").unwrap();
@@ -412,6 +451,7 @@ mod tests {
             content: "Original content".to_string(),
             quality_score: 0.5,
             heading_count: 0,
+            content_simhash: 0,
         };
 
         index.index_document(&doc1, "hash1").unwrap();
@@ -424,6 +464,7 @@ mod tests {
             content: "Updated content about Rust".to_string(),
             quality_score: 0.5,
             heading_count: 0,
+            content_simhash: 0,
         };
 
         index.index_document(&doc2, "hash2").unwrap();
@@ -450,6 +491,7 @@ mod tests {
             content: "Test content".to_string(),
             quality_score: 0.5,
             heading_count: 0,
+            content_simhash: 0,
         };
 
         index.index_document(&doc, "hash").unwrap();
@@ -481,6 +523,7 @@ mod tests {
             description: String::new(),
             quality_score: 0.5,
             heading_count: 0,
+            content_simhash: 0,
         };
 
         index.index_document(&doc, "hash123").unwrap();
@@ -502,6 +545,7 @@ mod tests {
             content: "Some content".to_string(),
             quality_score: 0.5,
             heading_count: 0,
+            content_simhash: 0,
         };
 
         index.index_document(&doc, "hash").unwrap();
@@ -529,6 +573,7 @@ mod tests {
                 content: content.to_string(),
                 quality_score: 0.5,
                 heading_count: 0,
+                content_simhash: 0,
             };
             index
                 .index_document(&doc, &format!("hash_{}", url))
@@ -555,6 +600,7 @@ mod tests {
                 content: format!("Content {}", i),
                 quality_score: 0.5,
                 heading_count: 0,
+                content_simhash: 0,
             };
             index.index_document(&doc, &format!("hash_{}", i)).unwrap();
         }
@@ -600,5 +646,25 @@ mod tests {
     fn test_prepare_fts_query_mixed_phrase_and_terms() {
         let result = prepare_fts_query("\"database proxy\" postgres");
         assert_eq!(result, "\"database proxy\" \"postgres\"");
+    }
+
+    #[test]
+    fn test_simhash_stored_and_retrieved() {
+        let index = create_test_index();
+        let doc = FtsDocument {
+            page_id: Uuid::new_v4(),
+            url: "https://example.com/test".to_string(),
+            title: "Test".to_string(),
+            description: String::new(),
+            content: "Test content".to_string(),
+            quality_score: 0.5,
+            heading_count: 0,
+            content_simhash: 12345u64,
+        };
+        index.index_document(&doc, "hash").unwrap();
+
+        let hashes = index.get_all_simhashes().unwrap();
+        assert_eq!(hashes.len(), 1);
+        assert_eq!(hashes[0].1, 12345u64);
     }
 }

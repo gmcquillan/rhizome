@@ -171,6 +171,7 @@ impl IndexEngine {
             content: extracted.content.clone(),
             quality_score: extracted.quality_score,
             heading_count: extracted.headings.len(),
+            content_simhash: 0,
         };
         self.fts.index_document(&fts_doc, content_hash)?;
 
