@@ -1,40 +1,37 @@
 # Rhizome
 
-A self-hosted web crawler and search engine with hybrid search and AI assistant integration.
-
-Rhizome crawls websites, indexes content using both keyword and semantic search, and exposes results through a CLI and an [MCP](https://modelcontextprotocol.io/) server that AI assistants like Claude can use directly.
+A self-hosted web crawler and search engine built for small-scale cooperative use. Crawl your corner of the web, index it with hybrid search, and share indexes with friends.
 
 ## Features
 
-- **Web crawling** with URL frontier, robots.txt respect, rate limiting, and domain scoping
+- **Fully self-contained** — everything stored in SQLite, no external databases required
 - **Hybrid search** combining BM25 keyword search with vector similarity (Reciprocal Rank Fusion)
-- **MCP server** for integration with Claude Desktop and other AI assistants
-- **Configurable** via environment variables or TOML, with sensible defaults
-- **Self-contained** — your data stays on your machine
+- **Cooperative search** — export/import indexes to share with friends, or query peers live
+- **Seed profiles** for repeatable, scheduled crawls
+- **HTTP API** with a bookmarklet for adding seeds from the browser
+- **MCP server** for integration with Claude and other AI assistants
+- **Zero-dependency keyword search** — Ollama needed only for semantic/hybrid mode
 
 ## Architecture
 
 ```
 crawl → index → search
                   ↕
-              MCP server → AI assistants
+           MCP server → AI assistants
+           HTTP server → peers / browser
 ```
 
 | Component | What it does | Backing store |
 |-----------|-------------|---------------|
-| Crawler   | Fetches pages, respects robots.txt, manages URL frontier | SQLite + JSON files |
-| Indexer   | Chunks text, generates embeddings, builds FTS index | Ollama + Qdrant + SQLite |
-| Search    | Hybrid retrieval with reciprocal rank fusion | Qdrant + SQLite |
-| MCP Server | Exposes search as tools over JSON-RPC (stdio) | — |
+| Crawler   | Fetches pages, respects robots.txt, manages URL frontier | SQLite (crawl.db) + raw JSON |
+| Indexer   | Chunks text, generates embeddings, builds FTS + vector index | SQLite (index.db) |
+| Search    | Hybrid retrieval with reciprocal rank fusion | SQLite (index.db) |
+| MCP Server | Exposes search + seed management over JSON-RPC (stdio) | — |
+| HTTP Server | REST API for peer queries, federated search, and seed management | — |
 
 ### Dependencies
 
-Rhizome requires two external services for indexing and semantic search:
-
-- [**Qdrant**](https://qdrant.tech/) — vector database for semantic search
-- [**Ollama**](https://ollama.ai/) — local embedding generation (uses `nomic-embed-text` by default)
-
-The crawler and keyword-only search work without these services.
+Rhizome's only external dependency is [**Ollama**](https://ollama.ai/) for generating embeddings (uses `nomic-embed-text` by default). Ollama is **optional** — keyword-only search works with zero external dependencies.
 
 ## Quick Start (Docker)
 
@@ -46,10 +43,10 @@ cd rhizome
 docker compose up -d
 ```
 
-This starts Rhizome, Qdrant, and Ollama. Then pull the embedding model and start crawling:
+This starts Rhizome (with HTTP API on port 7890) and Ollama. Then pull the embedding model and start crawling:
 
 ```bash
-# Pull the embedding model (first time only)
+# Pull the embedding model (optional — keyword search works without it)
 docker compose exec ollama ollama pull nomic-embed-text
 
 # Crawl and index in one step
@@ -74,27 +71,26 @@ docker compose run rhizome index
 ### Prerequisites
 
 - [Rust](https://rustup.rs/) (1.75+)
-- [Qdrant](https://qdrant.tech/documentation/quick-start/) running on `localhost:6334` (gRPC port)
-- [Ollama](https://ollama.ai/) running on `localhost:11434` with `nomic-embed-text` pulled
+- [Ollama](https://ollama.ai/) (optional — needed for semantic/hybrid search)
 
-### Build and run
+### Build and install
 
 ```bash
-cargo build --release
+cargo install --path .
 
 # Crawl and index in one step
-./target/release/rhizome sync https://example.com
+rhizome sync https://example.com
 
 # Or crawl and index separately
-./target/release/rhizome crawl https://example.com --depth 3 -j 8
-./target/release/rhizome index
+rhizome crawl https://example.com --depth 3 -j 8
+rhizome index
 
 # Search
-./target/release/rhizome search "your query"
+rhizome search "your query"
 
 # Manage your corpus
-./target/release/rhizome list --verbose
-./target/release/rhizome delete "https://example.com/old-page"
+rhizome list --verbose
+rhizome delete "https://example.com/old-page"
 ```
 
 ## CLI Reference
