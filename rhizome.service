@@ -1,0 +1,17 @@
+[Unit]
+Description=Rhizome - Self-hosted web crawler and search engine
+Documentation=https://github.com/gmcquillan/rhizome
+After=network-online.target docker.service
+Requires=docker.service
+
+[Service]
+Type=simple
+# Edit this to point at your rhizome clone:
+WorkingDirectory=/opt/rhizome
+ExecStart=/usr/bin/docker compose up
+ExecStop=/usr/bin/docker compose down
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

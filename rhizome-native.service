@@ -1,0 +1,26 @@
+[Unit]
+Description=Rhizome - Self-hosted web crawler and search engine
+Documentation=https://github.com/gmcquillan/rhizome
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.cargo/bin/rhizome serve --http
+Restart=on-failure
+RestartSec=5
+
+# Data lives in ~/.local/share/rhizome by default;
+# override with this env var if needed:
+# Environment=RHIZOME_DATA_DIR=%h/.local/share/rhizome
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindPaths=%h/.config/rhizome %h/.local/share/rhizome %h/.cargo/bin/rhizome
+ReadWritePaths=%h/.local/share/rhizome
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target
