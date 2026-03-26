@@ -101,6 +101,7 @@ Crawl one or more seed URLs.
 
 | Flag | Default | Description |
 |------|---------|-------------|
+| `--profile <PROFILE>` | — | Use a seed profile instead of inline URLs |
 | `-d, --depth <N>` | 3 | Maximum crawl depth from seed URLs |
 | `-r, --rate-limit <N>` | 1.5 | Requests per second |
 | `-s, --scope <SCOPE>` | same-domain | `same-host`, `same-domain`, or `any` |
@@ -109,12 +110,44 @@ Crawl one or more seed URLs.
 | `-j, --concurrency <N>` | 4 | Maximum concurrent requests |
 | `-v, --verbose` | false | Debug logging |
 
+### `rhizome seed`
+
+Manage seed profiles for repeatable crawls.
+
+#### `rhizome seed add <PROFILE> <URLS...>`
+
+Add seed URLs to a profile (creates the profile if it doesn't exist).
+
+#### `rhizome seed remove <PROFILE> <URLS...>`
+
+Remove seed URLs from a profile.
+
+#### `rhizome seed list [PROFILE]`
+
+List all profiles, or show seeds in a specific profile.
+
+#### `rhizome seed delete-profile <PROFILE>`
+
+Delete a profile and all its seeds.
+
+#### `rhizome seed config <PROFILE>`
+
+Show or update per-profile crawl settings.
+
+| Flag | Description |
+|------|-------------|
+| `--depth <N>` | Maximum crawl depth |
+| `--scope <SCOPE>` | Domain scope (`same-host`, `same-domain`, `any`) |
+| `--rate-limit <N>` | Requests per second |
+| `--concurrency <N>` | Maximum concurrent requests |
+
 ### `rhizome index`
 
-Process crawled pages into a searchable index. Requires Qdrant and Ollama.
+Process crawled pages into a searchable index. Requires Ollama for semantic search.
 
 | Flag | Default | Description |
 |------|---------|-------------|
+| `--full` | false | Embed all pages (skip triage, disable quality gate) |
 | `-v, --verbose` | false | Debug logging |
 
 ### `rhizome search <QUERY>`
@@ -125,15 +158,76 @@ Query the index.
 |------|---------|-------------|
 | `-l, --limit <N>` | 10 | Number of results |
 | `-m, --mode <MODE>` | hybrid | `hybrid`, `semantic`, or `keyword` |
+| `--promote <PROFILE>` | — | Promote result URLs to a seed profile |
+| `--include <REMOTES...>` | — | Include named remote indexes in search |
+| `--include-all` | false | Include all imported remote indexes |
 | `-v, --verbose` | false | Debug logging |
 
 ### `rhizome serve`
 
-Start the MCP server (JSON-RPC over stdio).
+Run the MCP server for AI assistant integration.
 
 | Flag | Default | Description |
 |------|---------|-------------|
+| `--http` | false | Also start HTTP search endpoint for peer queries |
+| `--port <PORT>` | 7890 | HTTP port (from config if not specified) |
 | `-v, --verbose` | false | Debug logging (to stderr) |
+
+### `rhizome export`
+
+Export a subset of the index to a portable file for sharing.
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--profile <PROFILE>` | — | Export pages matching a seed profile's domains |
+| `--domain <DOMAINS...>` | — | Export pages matching these domains |
+| `-o, --output <PATH>` | — | Output file path |
+| `--node-name <NAME>` | *(empty)* | Node name to embed in export metadata |
+
+### `rhizome import <PATH>`
+
+Import a remote index for cross-index search.
+
+| Flag | Description |
+|------|-------------|
+| `-n, --name <NAME>` | Name for this remote index (required) |
+
+### `rhizome remotes`
+
+Manage imported remote indexes.
+
+#### `rhizome remotes list`
+
+List all imported remote indexes.
+
+#### `rhizome remotes remove <NAME>`
+
+Remove an imported remote index.
+
+### `rhizome peers`
+
+Manage peer nodes for cooperative search.
+
+#### `rhizome peers list`
+
+List configured peers.
+
+#### `rhizome peers add <NAME> <URL>`
+
+Add a peer node (e.g., `rhizome peers add alice http://alice.local:7890`).
+
+#### `rhizome peers remove <NAME>`
+
+Remove a peer node.
+
+### `rhizome sync <URL>`
+
+Crawl and index a single URL in one step.
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `-d, --depth <N>` | 2 | Maximum crawl depth |
+| `-v, --verbose` | false | Debug logging |
 
 ### `rhizome stats`
 
@@ -157,7 +251,7 @@ Reset the corpus at different granularities.
 
 #### `rhizome reset all`
 
-Remove everything — crawl data, index database, vectors, and raw storage. Start completely fresh.
+Remove everything — crawl data, index, vectors, and raw storage. Start completely fresh.
 
 #### `rhizome reset domain <DOMAIN>`
 
@@ -169,16 +263,30 @@ rhizome reset domain example.com
 
 #### `rhizome reset index`
 
-Remove all indexed data (FTS database and vectors) but keep crawl data and raw storage. Re-index with `rhizome index`.
+Remove all indexed data (FTS and vectors) but keep crawl data and raw storage. Re-index with `rhizome index`.
 
-### `rhizome sync <URL>`
+### `rhizome eval` *(developer)*
 
-Crawl and index a URL in one step.
+Evaluate search quality against a golden set.
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `-d, --depth <N>` | 2 | Maximum crawl depth |
-| `-v, --verbose` | false | Debug logging |
+| `--save-baseline` | false | Save current scores as baseline |
+| `--queries <PATH>` | eval/queries.txt | Path to queries file |
+| `--qrels <PATH>` | eval/qrels.txt | Path to relevance judgments file |
+| `--baseline <PATH>` | eval/baseline.json | Path to baseline file |
+| `-v, --verbose` | false | Show full ranked lists per query |
+
+### `rhizome eval-triage` *(developer)*
+
+Evaluate triage classification accuracy against a golden set.
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--save-baseline` | false | Save current scores as baseline |
+| `--golden-set <PATH>` | eval/triage_golden.txt | Path to golden set file |
+| `--baseline <PATH>` | eval/triage_baseline.json | Path to baseline file |
+| `-v, --verbose` | false | Show per-example results |
 
 ## Configuration
 
