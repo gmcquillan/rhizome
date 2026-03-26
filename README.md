@@ -342,7 +342,11 @@ Copy the systemd unit and edit the working directory to point at your rhizome cl
 
 ```bash
 sudo cp rhizome.service /etc/systemd/system/
-sudo systemctl edit rhizome  # set WorkingDirectory= to your clone path
+
+# Edit WorkingDirectory= to point at your rhizome clone
+sudo sed -i 's|/opt/rhizome|/path/to/your/rhizome|' /etc/systemd/system/rhizome.service
+
+sudo systemctl daemon-reload
 sudo systemctl enable --now rhizome
 ```
 
