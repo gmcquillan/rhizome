@@ -29,14 +29,14 @@ Section order:
    | Component | What it does | Backing store |
    |-----------|-------------|---------------|
    | Crawler | Fetches pages, respects robots.txt, URL frontier | SQLite (crawl.db) + raw JSON |
-   | Indexer | Chunks text, generates embeddings, builds FTS index | SQLite (index.db) + Ollama |
+   | Indexer | Chunks text, generates embeddings, builds FTS + vector index | SQLite (index.db) |
    | Search | Hybrid retrieval with reciprocal rank fusion | SQLite (index.db) |
    | MCP Server | Exposes search + seed management over JSON-RPC (stdio) | — |
-   | HTTP Server | REST API for peer queries and seed management | — |
+   | HTTP Server | REST API for peer queries, federated search, and seed management | — |
 
-   Dependencies section: Only **Ollama** (optional — needed for semantic/hybrid search). Keyword-only search has zero external dependencies.
+   Dependencies section: Only **Ollama** (optional service dependency — needed for embedding generation used by semantic/hybrid search). Keyword-only search has zero external dependencies.
 
-3. **Quick Start (Docker)** — keep docker compose flow but remove Qdrant references (see deliverable #3). Steps: clone, `docker compose up -d`, pull embedding model, sync, search.
+3. **Quick Start (Docker)** — keep docker compose flow but remove Qdrant references (see deliverable #3). Steps: clone, `docker compose up -d`, pull embedding model, sync, search. Note that keyword-only search works without pulling the Ollama model.
 
 4. **Quick Start (From Source)** — Prerequisites: Rust 1.75+, Ollama (optional). Build, `cargo install --path .`, sync, search. Note that keyword search works without Ollama.
 
@@ -50,7 +50,7 @@ Section order:
    - `import` — NEW
    - `remotes` (list, remove) — NEW
    - `peers` (list, add, remove) — NEW
-   - `sync` (existing)
+   - `sync` (existing, note: single URL only)
    - `stats` (existing)
    - `list` (existing)
    - `delete` (existing)
@@ -59,9 +59,9 @@ Section order:
 
 6. **Cooperative Search** — new section, prominent placement:
    - Concept: you crawl your corner, friends crawl theirs, share indexes
-   - Workflow: export → share file → import
+   - Workflow: `export --profile myseeds -o my-index.rhizome` → share file → `import`
    - Live peers: `peers add`, `serve --http`, `search --include-all`
-   - HTTP API endpoints: `/api/search`, `/api/seed`, `/api/stats`, `/api/health`, `/api/seed/bookmarklet`
+   - HTTP API endpoints: `/api/search` (POST), `/api/seed` (POST), `/api/seed/add` (GET, used by bookmarklet), `/api/seed/bookmarklet` (GET, returns JS), `/api/stats` (GET), `/api/health` (GET)
 
 7. **Deployment** — new section:
    - Docker-based systemd unit (wraps `docker compose`)
@@ -84,7 +84,7 @@ Section order:
 
 ### 2. rhizome.service — rewrite to wrap Docker
 
-Replace the current native-binary unit with a Docker Compose-based unit:
+Ship both a Docker Compose-based unit (primary) and keep the native-binary unit as an alternative. The Docker unit:
 
 ```ini
 [Unit]
@@ -105,7 +105,9 @@ RestartSec=10
 WantedBy=multi-user.target
 ```
 
-The unit file will use a placeholder path with instructions to edit `WorkingDirectory` to point at the user's clone. This is a system-level unit (not `--user`) since Docker typically runs as root.
+The unit file will use a placeholder path with instructions to edit `WorkingDirectory` to point at the user's clone. This is a system-level unit (not `--user`) since Docker typically runs as root. Note for rootless Docker/Podman users: the unit can be adapted to a `--user` unit.
+
+The existing native-binary unit (`rhizome.service` with hardened ProtectHome/BindPaths/NoNewPrivileges) will be preserved as `rhizome-native.service` for users who build from source.
 
 ### 3. docker-compose.yml — remove Qdrant
 
@@ -113,9 +115,9 @@ The compose file still defines a `qdrant` service and sets `RHIZOME_QDRANT_URL`.
 - Remove the `qdrant` service
 - Remove `qdrant-data` volume
 - Remove `RHIZOME_QDRANT_URL` env var
-- Remove `depends_on: qdrant`
+- Remove `depends_on: qdrant` (update to only reference `ollama`)
 - Add `--http` to the default CMD so the container serves the HTTP API by default
-- Expose port 7890
+- Expose port 7890 (`"7890:7890"`)
 
 Updated compose will have just two services: `ollama` and `rhizome`.
 
