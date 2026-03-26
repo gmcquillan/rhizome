@@ -288,51 +288,97 @@ Evaluate triage classification accuracy against a golden set.
 | `--baseline <PATH>` | eval/triage_baseline.json | Path to baseline file |
 | `-v, --verbose` | false | Show per-example results |
 
-## Configuration
+## Cooperative Search
 
-All settings can be configured via environment variables, a TOML config file, or both. Precedence: **environment variables > config file > defaults**.
+Rhizome is designed for small-scale cooperative use — you crawl your corner of the web, friends crawl theirs, and you share what you find.
 
-### Environment Variables
+### Offline Sharing
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `RHIZOME_DATA_DIR` | `~/.local/share/rhizome` | Data storage directory |
-| `RHIZOME_USER_AGENT` | Googlebot UA | Crawler User-Agent string |
-| `RHIZOME_RATE_LIMIT` | `1.5` | Requests per second |
-| `RHIZOME_MAX_DEPTH` | `3` | Maximum crawl depth |
-| `RHIZOME_TIMEOUT_SECS` | `30` | HTTP request timeout |
-| `RHIZOME_MAX_RETRIES` | `3` | Max retries per URL |
-| `RHIZOME_MAX_CONCURRENT` | `4` | Maximum concurrent crawl requests |
-| `RHIZOME_OLLAMA_URL` | `http://localhost:11434` | Ollama API endpoint |
-| `RHIZOME_EMBEDDING_MODEL` | `nomic-embed-text` | Ollama embedding model |
-| `RHIZOME_QDRANT_URL` | `http://localhost:6334` | Qdrant API endpoint |
-| `RHIZOME_TRANSPORT` | `stdio` | MCP server transport |
+Export a subset of your index and share the file:
 
-### Config File
+```bash
+# Export pages matching a seed profile's domains
+rhizome export --profile myseeds -o my-index.rhizome
 
-Rhizome also reads `$XDG_CONFIG_HOME/rhizome/config.toml` (typically `~/.config/rhizome/config.toml`) if it exists. Environment variables override any values set in the file.
+# Share the file with a friend, then they import it
+rhizome import my-index.rhizome --name alice
 
-```toml
-[crawler]
-user_agent = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
-rate_limit = 1.5
-max_depth = 3
-timeout_secs = 30
-max_retries = 3
-max_concurrent = 4
+# Search across your index and Alice's
+rhizome search --include alice "query"
+```
 
-[index]
-ollama_url = "http://localhost:11434"
-embedding_model = "nomic-embed-text"
-qdrant_url = "http://localhost:6334"
+### Live Peers
 
-[server]
-transport = "stdio"
+For real-time federated search, connect to friends running the HTTP API:
+
+```bash
+# Add a peer
+rhizome peers add alice http://alice.local:7890
+
+# Search your index and all peers
+rhizome search --include-all "distributed systems"
+```
+
+Peers require `rhizome serve --http` running on both sides.
+
+### HTTP API
+
+The HTTP server (`rhizome serve --http`) exposes these endpoints:
+
+| Endpoint | Method | Description |
+|----------|--------|-------------|
+| `/api/search` | POST | Search the index (JSON body: `query`, `limit`, `mode`) |
+| `/api/stats` | GET | Index statistics |
+| `/api/seed` | POST | Add a URL to a seed profile (JSON body: `url`, `profile`) |
+| `/api/seed/add` | GET | Add seed via query params (used by bookmarklet) |
+| `/api/seed/bookmarklet` | GET | Returns bookmarklet JavaScript |
+| `/api/health` | GET | Health check |
+
+## Deployment
+
+### Docker (recommended)
+
+Copy the systemd unit and edit the working directory to point at your rhizome clone:
+
+```bash
+sudo cp rhizome.service /etc/systemd/system/
+sudo systemctl edit rhizome  # set WorkingDirectory= to your clone path
+sudo systemctl enable --now rhizome
+```
+
+Check status and logs:
+
+```bash
+sudo systemctl status rhizome
+journalctl -u rhizome -f
+```
+
+### Native Binary
+
+For users who built from source, a hardened user-level unit is provided:
+
+```bash
+mkdir -p ~/.config/systemd/user
+cp rhizome-native.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now rhizome-native
+```
+
+Check logs:
+
+```bash
+journalctl --user -u rhizome-native -f
+```
+
+To keep the service running after logout (headless servers):
+
+```bash
+loginctl enable-linger $USER
 ```
 
 ## MCP Integration
 
-To use Rhizome as a search tool in Claude Desktop, add it to your MCP configuration:
+To use Rhizome as a search tool in Claude Desktop or other MCP clients, add it to your MCP configuration:
 
 ```json
 {
@@ -358,9 +404,68 @@ Or with Docker:
 }
 ```
 
-The MCP server exposes two tools:
-- **`search`** — hybrid search across indexed content (query, limit, mode)
-- **`get_stats`** — index statistics
+The MCP server exposes three tools:
+
+- **`search`** — hybrid search across indexed content (params: `query`, `limit`, `mode`)
+- **`get_stats`** — index statistics (page count, vector count, content size)
+- **`add_seed`** — add a URL to a seed profile for future crawling (params: `url`, `profile`)
+
+## Configuration
+
+All settings can be configured via environment variables, a TOML config file, or both. Precedence: **environment variables > config file > defaults**.
+
+### Environment Variables
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `RHIZOME_DATA_DIR` | `~/.local/share/rhizome` | Data storage directory |
+| `RHIZOME_USER_AGENT` | Googlebot UA | Crawler User-Agent string |
+| `RHIZOME_RATE_LIMIT` | `1.5` | Requests per second |
+| `RHIZOME_MAX_DEPTH` | `3` | Maximum crawl depth |
+| `RHIZOME_TIMEOUT_SECS` | `30` | HTTP request timeout |
+| `RHIZOME_MAX_RETRIES` | `3` | Max retries per URL |
+| `RHIZOME_MAX_CONCURRENT` | `4` | Maximum concurrent crawl requests |
+| `RHIZOME_OLLAMA_URL` | `http://localhost:11434` | Ollama API endpoint |
+| `RHIZOME_EMBEDDING_MODEL` | `nomic-embed-text` | Embedding model name |
+| `RHIZOME_TRIAGE_MODEL` | `qwen2:1.5b` | Triage classification model |
+| `RHIZOME_MIN_QUALITY_FOR_EMBEDDING` | `0.5` | Minimum quality score for embedding |
+| `RHIZOME_MIN_CONTENT_LENGTH_FOR_EMBEDDING` | `500` | Minimum content length for embedding |
+| `RHIZOME_ENABLE_TRIAGE` | `false` | Enable AI quality triage |
+| `RHIZOME_MAX_CHUNKS_PER_PAGE` | `50` | Maximum chunks per page |
+| `RHIZOME_BM25_WEIGHT_URL` | `1.0` | BM25 URL field weight |
+| `RHIZOME_BM25_WEIGHT_TITLE` | `5.0` | BM25 title field weight |
+| `RHIZOME_BM25_WEIGHT_DESCRIPTION` | `2.0` | BM25 description field weight |
+| `RHIZOME_BM25_WEIGHT_CONTENT` | `1.0` | BM25 content field weight |
+| `RHIZOME_TRANSPORT` | `stdio` | MCP transport mode |
+| `RHIZOME_HTTP_PORT` | `7890` | HTTP server port |
+| `RHIZOME_NODE_NAME` | *(empty)* | Node name for exports and peer identification |
+
+### Config File
+
+Rhizome reads `$XDG_CONFIG_HOME/rhizome/config.toml` (typically `~/.config/rhizome/config.toml`) if it exists. Environment variables override any values set in the file.
+
+```toml
+[crawler]
+user_agent = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
+rate_limit = 1.5
+max_depth = 3
+timeout_secs = 30
+max_retries = 3
+max_concurrent = 4
+
+[index]
+ollama_url = "http://localhost:11434"
+embedding_model = "nomic-embed-text"
+
+[server]
+transport = "stdio"
+http_port = 7890
+node_name = "mynode"
+
+[[server.peers]]
+name = "alice"
+url = "http://alice.local:7890"
+```
 
 ## License
 
