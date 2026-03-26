@@ -1,12 +1,4 @@
 services:
-  qdrant:
-    image: qdrant/qdrant:latest
-    ports:
-      - "6333:6333"
-      - "6334:6334"
-    volumes:
-      - qdrant-data:/qdrant/storage
-
   ollama:
     image: ollama/ollama:latest
     ports:
@@ -18,23 +10,23 @@ services:
     build: .
     image: ghcr.io/gmcquillan/rhizome:latest
     depends_on:
-      - qdrant
       - ollama
+    ports:
+      - "7890:7890"
     volumes:
       - rhizome-data:/data
     environment:
-      RHIZOME_QDRANT_URL: http://qdrant:6334
       RHIZOME_OLLAMA_URL: http://ollama:11434
       RHIZOME_DATA_DIR: /data
     stdin_open: true
-    # Default command is "serve" (MCP server over stdio).
+    # Default: serve with HTTP API on port 7890.
     # Override for other commands:
     #   docker compose run rhizome crawl https://example.com
     #   docker compose run rhizome index
     #   docker compose run rhizome search "your query"
     #   docker compose run rhizome stats
+    command: ["serve", "--http"]
 
 volumes:
-  qdrant-data:
   ollama-data:
   rhizome-data:
