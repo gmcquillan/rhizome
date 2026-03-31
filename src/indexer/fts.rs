@@ -80,6 +80,12 @@ impl FtsIndex {
             }
         }
 
+        if version < 4 {
+            self.migrate_v3_to_v4()?;
+            self.conn
+                .execute("UPDATE schema_version SET version = 4", [])?;
+        }
+
         Ok(())
     }
 
@@ -109,6 +115,69 @@ impl FtsIndex {
             "ALTER TABLE pages ADD COLUMN content_simhash INTEGER NOT NULL DEFAULT 0",
             [],
         );
+        Ok(())
+    }
+
+    fn migrate_v3_to_v4(&self) -> Result<()> {
+        // Add graph_authority column to pages (ignore error if already exists)
+        let _ = self.conn.execute(
+            "ALTER TABLE pages ADD COLUMN graph_authority REAL NOT NULL DEFAULT 0.0",
+            [],
+        );
+
+        self.conn.execute_batch(
+            r#"
+            -- Link graph: outgoing links from crawled pages
+            CREATE TABLE IF NOT EXISTS link_edges (
+                source_page_id TEXT NOT NULL,
+                target_url TEXT NOT NULL,
+                anchor_text TEXT,
+                UNIQUE(source_page_id, target_url)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_link_edges_target_url ON link_edges(target_url);
+            CREATE INDEX IF NOT EXISTS idx_link_edges_source_page_id ON link_edges(source_page_id);
+
+            -- Named entities extracted from pages
+            CREATE TABLE IF NOT EXISTS entities (
+                entity_id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                entity_type TEXT NOT NULL,
+                canonical_name TEXT NOT NULL,
+                UNIQUE(canonical_name, entity_type)
+            );
+
+            -- Junction: which entities appear on which pages
+            CREATE TABLE IF NOT EXISTS page_entities (
+                page_id TEXT NOT NULL,
+                entity_id INTEGER NOT NULL REFERENCES entities(entity_id),
+                mention_count INTEGER DEFAULT 1,
+                source TEXT NOT NULL,
+                confidence REAL DEFAULT 1.0,
+                PRIMARY KEY (page_id, entity_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_page_entities_entity_id ON page_entities(entity_id);
+
+            -- Chunk similarity graph for memory reinforcement
+            CREATE TABLE IF NOT EXISTS similarity_edges (
+                chunk_a INTEGER NOT NULL,
+                chunk_b INTEGER NOT NULL,
+                base_score REAL NOT NULL,
+                interaction_boost REAL DEFAULT 0.0,
+                combined_score REAL GENERATED ALWAYS AS (base_score + interaction_boost) STORED,
+                created_at TEXT DEFAULT (datetime('now')),
+                last_reinforced TEXT,
+                PRIMARY KEY (chunk_a, chunk_b),
+                CHECK (chunk_a < chunk_b)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_similarity_edges_chunk_a ON similarity_edges(chunk_a);
+            CREATE INDEX IF NOT EXISTS idx_similarity_edges_chunk_b ON similarity_edges(chunk_b);
+            CREATE INDEX IF NOT EXISTS idx_similarity_edges_combined_score ON similarity_edges(combined_score DESC);
+            "#,
+        )?;
+
         Ok(())
     }
 
@@ -649,6 +718,78 @@ mod tests {
     fn test_prepare_fts_query_mixed_phrase_and_terms() {
         let result = prepare_fts_query("\"database proxy\" postgres");
         assert_eq!(result, "\"database proxy\" \"postgres\"");
+    }
+
+    #[test]
+    fn test_migrate_to_v4_creates_graph_tables() {
+        let index = create_test_index();
+        let conn = &index.conn;
+
+        // Verify schema_version is 4
+        let version: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(version), 0) FROM schema_version",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, 4, "schema_version should be 4");
+
+        // Verify link_edges table exists with expected columns
+        let link_edges_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('link_edges')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(link_edges_count > 0, "link_edges table should exist");
+
+        // Verify entities table exists
+        let entities_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('entities')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(entities_count > 0, "entities table should exist");
+
+        // Verify page_entities table exists
+        let page_entities_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('page_entities')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(page_entities_count > 0, "page_entities table should exist");
+
+        // Verify similarity_edges table exists
+        let similarity_edges_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('similarity_edges')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            similarity_edges_count > 0,
+            "similarity_edges table should exist"
+        );
+
+        // Verify graph_authority column exists on pages
+        let graph_authority_exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('pages') WHERE name = 'graph_authority'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            graph_authority_exists, 1,
+            "graph_authority column should exist on pages"
+        );
     }
 
     #[test]
