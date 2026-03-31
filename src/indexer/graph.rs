@@ -258,6 +258,155 @@ pub fn get_graph_authority(conn: &Connection, url: &str) -> Result<f64> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Similarity graph — chunk-level k-NN edges
+// ---------------------------------------------------------------------------
+
+/// A similarity edge returned by query functions.
+#[derive(Debug, Clone)]
+pub struct SimilarityEdge {
+    pub neighbor_id: i64,
+    pub base_score: f64,
+    pub interaction_boost: f64,
+    pub combined_score: f64,
+}
+
+/// Insert or update a single similarity edge.
+///
+/// Canonical ordering (chunk_a < chunk_b) is enforced automatically.
+/// On conflict the higher `base_score` is kept.
+pub fn store_similarity_edge(
+    conn: &Connection,
+    chunk_a: i64,
+    chunk_b: i64,
+    base_score: f64,
+) -> Result<()> {
+    let (a, b) = if chunk_a < chunk_b {
+        (chunk_a, chunk_b)
+    } else {
+        (chunk_b, chunk_a)
+    };
+    conn.execute(
+        "INSERT INTO similarity_edges (chunk_a, chunk_b, base_score)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(chunk_a, chunk_b)
+         DO UPDATE SET base_score = MAX(base_score, excluded.base_score)",
+        params![a, b, base_score],
+    )?;
+    Ok(())
+}
+
+/// Batch-store multiple similarity edges. Returns the number of rows inserted
+/// or updated.
+pub fn store_similarity_edges_batch(
+    conn: &Connection,
+    edges: &[(i64, i64, f64)],
+) -> Result<usize> {
+    let mut stmt = conn.prepare(
+        "INSERT INTO similarity_edges (chunk_a, chunk_b, base_score)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(chunk_a, chunk_b)
+         DO UPDATE SET base_score = MAX(base_score, excluded.base_score)",
+    )?;
+
+    let mut count = 0usize;
+    for &(chunk_a, chunk_b, base_score) in edges {
+        if chunk_a == chunk_b {
+            continue; // self-loops are meaningless
+        }
+        let (a, b) = if chunk_a < chunk_b {
+            (chunk_a, chunk_b)
+        } else {
+            (chunk_b, chunk_a)
+        };
+        stmt.execute(params![a, b, base_score])?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// Return similarity edges for `chunk_id`, ordered by `combined_score` DESC.
+///
+/// The query checks both sides of the edge (chunk_a and chunk_b) because the
+/// table enforces chunk_a < chunk_b canonical form.
+pub fn get_similar_by_id(
+    conn: &Connection,
+    chunk_id: i64,
+    limit: usize,
+) -> Result<Vec<SimilarityEdge>> {
+    let mut stmt = conn.prepare(
+        r#"
+        SELECT
+            CASE WHEN chunk_a = ?1 THEN chunk_b ELSE chunk_a END AS neighbor_id,
+            base_score,
+            interaction_boost,
+            combined_score
+        FROM similarity_edges
+        WHERE chunk_a = ?1 OR chunk_b = ?1
+        ORDER BY combined_score DESC
+        LIMIT ?2
+        "#,
+    )?;
+
+    let results = stmt.query_map(params![chunk_id, limit as i64], |row| {
+        Ok(SimilarityEdge {
+            neighbor_id: row.get(0)?,
+            base_score: row.get(1)?,
+            interaction_boost: row.get(2)?,
+            combined_score: row.get(3)?,
+        })
+    })?;
+
+    results.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+}
+
+/// Increment the `interaction_boost` on the edge between `id_a` and `id_b`.
+///
+/// Returns `true` if an edge existed and was updated, `false` otherwise.
+pub fn reinforce_pair(
+    conn: &Connection,
+    id_a: i64,
+    id_b: i64,
+    boost_delta: f64,
+) -> Result<bool> {
+    let (a, b) = if id_a < id_b { (id_a, id_b) } else { (id_b, id_a) };
+    let rows = conn.execute(
+        "UPDATE similarity_edges
+         SET interaction_boost = interaction_boost + ?3,
+             last_reinforced   = datetime('now')
+         WHERE chunk_a = ?1 AND chunk_b = ?2",
+        params![a, b, boost_delta],
+    )?;
+    Ok(rows > 0)
+}
+
+/// Multiply all `interaction_boost` values by `decay_factor`.
+///
+/// Boosts that fall below 0.001 are zeroed out. Returns the number of rows
+/// that were actually modified (i.e. had a non-zero boost before decay).
+pub fn decay_interaction_boosts(conn: &Connection, decay_factor: f64) -> Result<usize> {
+    let rows = conn.execute(
+        "UPDATE similarity_edges
+         SET interaction_boost =
+             CASE WHEN interaction_boost * ?1 < 0.001 THEN 0.0
+                  ELSE interaction_boost * ?1
+             END
+         WHERE interaction_boost > 0.0",
+        params![decay_factor],
+    )?;
+    Ok(rows)
+}
+
+/// Total number of edges in the similarity graph.
+pub fn get_similarity_edge_count(conn: &Connection) -> Result<usize> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM similarity_edges",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(count as usize)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -423,5 +572,95 @@ mod tests {
 
         delete_link_edges_for_page(conn, page_a).unwrap();
         assert_eq!(get_link_edge_count(conn).unwrap(), 0);
+    }
+
+    // -----------------------------------------------------------------------
+    // Similarity graph tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_store_and_query_similarity_edges() {
+        let fts = setup_test_db();
+        let conn = fts.conn();
+
+        // Store three edges from chunk 1
+        store_similarity_edge(conn, 1, 2, 0.9).unwrap();
+        store_similarity_edge(conn, 1, 3, 0.7).unwrap();
+        store_similarity_edge(conn, 1, 4, 0.5).unwrap();
+
+        assert_eq!(get_similarity_edge_count(conn).unwrap(), 3);
+
+        // Query neighbours of chunk 1
+        let edges = get_similar_by_id(conn, 1, 10).unwrap();
+        assert_eq!(edges.len(), 3);
+
+        // Should be ordered by combined_score DESC (no boost yet, so by base_score)
+        assert_eq!(edges[0].neighbor_id, 2);
+        assert!((edges[0].base_score - 0.9).abs() < 1e-9);
+        assert_eq!(edges[1].neighbor_id, 3);
+        assert_eq!(edges[2].neighbor_id, 4);
+
+        // interaction_boost starts at zero
+        assert!((edges[0].interaction_boost).abs() < 1e-9);
+        // combined_score == base_score when boost is 0
+        assert!((edges[0].combined_score - edges[0].base_score).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_similarity_canonical_ordering() {
+        let fts = setup_test_db();
+        let conn = fts.conn();
+
+        // Store with reversed order — should be normalised to (3, 5)
+        store_similarity_edge(conn, 5, 3, 0.9).unwrap();
+
+        let edges = get_similar_by_id(conn, 3, 10).unwrap();
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].neighbor_id, 5);
+        assert!((edges[0].base_score - 0.9).abs() < 1e-9);
+
+        // Also reachable from the other side
+        let edges_from_5 = get_similar_by_id(conn, 5, 10).unwrap();
+        assert_eq!(edges_from_5.len(), 1);
+        assert_eq!(edges_from_5[0].neighbor_id, 3);
+    }
+
+    #[test]
+    fn test_reinforce_and_decay() {
+        let fts = setup_test_db();
+        let conn = fts.conn();
+
+        store_similarity_edge(conn, 10, 20, 0.8).unwrap();
+
+        // Reinforce the edge
+        let updated = reinforce_pair(conn, 10, 20, 0.1).unwrap();
+        assert!(updated, "reinforce should return true for existing edge");
+
+        let edges = get_similar_by_id(conn, 10, 5).unwrap();
+        assert_eq!(edges.len(), 1);
+        assert!((edges[0].interaction_boost - 0.1).abs() < 1e-9);
+        assert!((edges[0].combined_score - 0.9).abs() < 1e-9);
+
+        // Decay with factor 0.5 → 0.1 * 0.5 = 0.05
+        let decayed = decay_interaction_boosts(conn, 0.5).unwrap();
+        assert_eq!(decayed, 1);
+
+        let edges_after = get_similar_by_id(conn, 10, 5).unwrap();
+        assert!((edges_after[0].interaction_boost - 0.05).abs() < 1e-9);
+
+        // Decay again with aggressive factor → drops below 0.001 and is zeroed
+        decay_interaction_boosts(conn, 0.01).unwrap();
+        let edges_zero = get_similar_by_id(conn, 10, 5).unwrap();
+        assert!((edges_zero[0].interaction_boost).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_reinforce_nonexistent_edge() {
+        let fts = setup_test_db();
+        let conn = fts.conn();
+
+        // No edge has been stored
+        let updated = reinforce_pair(conn, 99, 100, 0.5).unwrap();
+        assert!(!updated, "reinforce should return false for missing edge");
     }
 }
