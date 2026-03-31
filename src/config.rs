@@ -35,6 +35,20 @@ pub struct IndexConfig {
     pub embedding_model: String,
     #[serde(default = "default_qdrant_url")]
     pub qdrant_url: String,
+    #[serde(default)]
+    pub graph: GraphConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraphConfig {
+    #[serde(default = "default_graph_enabled")]
+    pub enabled: bool,
+    #[serde(default = "default_authority_weight")]
+    pub authority_weight: f64,
+    #[serde(default = "default_entity_weight")]
+    pub entity_weight: f64,
+    #[serde(default = "default_cohesion_weight")]
+    pub cohesion_weight: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,6 +97,22 @@ fn default_transport() -> String {
     "stdio".to_string()
 }
 
+fn default_graph_enabled() -> bool {
+    true
+}
+
+fn default_authority_weight() -> f64 {
+    0.3
+}
+
+fn default_entity_weight() -> f64 {
+    0.3
+}
+
+fn default_cohesion_weight() -> f64 {
+    0.4
+}
+
 impl Default for CrawlerConfig {
     fn default() -> Self {
         Self {
@@ -102,6 +132,18 @@ impl Default for IndexConfig {
             ollama_url: default_ollama_url(),
             embedding_model: default_embedding_model(),
             qdrant_url: default_qdrant_url(),
+            graph: GraphConfig::default(),
+        }
+    }
+}
+
+impl Default for GraphConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_graph_enabled(),
+            authority_weight: default_authority_weight(),
+            entity_weight: default_entity_weight(),
+            cohesion_weight: default_cohesion_weight(),
         }
     }
 }
