@@ -1,7 +1,9 @@
 use crate::config::IndexConfig;
+use crate::crawler::link_extractor::{DomainScope, LinkExtractor};
 use crate::crawler::ContentStorage;
 use crate::indexer::chunker::Chunker;
 use crate::indexer::fts::{FtsDocument, FtsIndex};
+use crate::indexer::graph;
 use crate::indexer::ollama::OllamaClient;
 use crate::indexer::qdrant::{IndexedChunk, QdrantClient};
 use crate::indexer::search::{HybridSearchResult, HybridSearcher, SearchMode};
@@ -49,6 +51,7 @@ pub struct IndexEngine {
     storage: ContentStorage,
     text_extractor: TextExtractor,
     chunker: Chunker,
+    link_extractor: LinkExtractor,
 }
 
 #[derive(Debug, Clone)]
@@ -117,6 +120,7 @@ impl IndexEngine {
             storage,
             text_extractor: TextExtractor::new(),
             chunker: Chunker::default(),
+            link_extractor: LinkExtractor::new(DomainScope::Any, &[]),
         })
     }
 
@@ -186,6 +190,9 @@ impl IndexEngine {
         // Read raw HTML
         let html = self.storage.read(content_hash)?;
 
+        // Extract structured links for the link graph
+        let structured_links = self.link_extractor.extract_links_with_anchors(&html, url);
+
         // Extract text content
         let extracted = self.text_extractor.extract(&html, url);
 
@@ -210,6 +217,15 @@ impl IndexEngine {
             content_simhash,
         };
         self.fts.index_document(&fts_doc, content_hash)?;
+
+        // Store link edges in the link graph
+        if let Err(e) = graph::store_link_edges(
+            self.fts.conn(),
+            page_id,
+            &structured_links,
+        ) {
+            warn!("Failed to store link edges for {}: {}", url, e);
+        }
 
         // Prepend description to content before chunking so it enters chunk #0
         let content_for_chunking = match extracted.description {
