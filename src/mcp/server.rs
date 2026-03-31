@@ -660,34 +660,29 @@ impl McpServer {
         // Check direct link A -> B
         output.push_str("=== Direct Links ===\n\n");
         if let Some(ref pid_a) = page_id_a {
-            if let Ok(page_uuid) = pid_a.parse::<uuid::Uuid>() {
-                let a_to_b: i64 = conn.query_row(
-                    "SELECT COUNT(*) FROM link_edges WHERE source_page_id = ?1 AND target_url = ?2",
-                    rusqlite::params![pid_a, url_b],
-                    |row| row.get(0),
-                ).unwrap_or(0);
+            let a_to_b: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM link_edges WHERE source_page_id = ?1 AND target_url = ?2",
+                rusqlite::params![pid_a, url_b],
+                |row| row.get(0),
+            ).unwrap_or(0);
 
-                if a_to_b > 0 {
-                    output.push_str("  A -> B: YES (A links to B)\n");
-                } else {
-                    output.push_str("  A -> B: no direct link\n");
-                }
+            if a_to_b > 0 {
+                output.push_str("  A -> B: YES (A links to B)\n");
+            } else {
+                output.push_str("  A -> B: no direct link\n");
+            }
 
-                // Check B -> A
-                let b_to_a: i64 = conn.query_row(
-                    "SELECT COUNT(*) FROM link_edges le JOIN pages p ON p.page_id = le.source_page_id WHERE p.url = ?1 AND le.target_url = ?2",
-                    rusqlite::params![url_b, url_a],
-                    |row| row.get(0),
-                ).unwrap_or(0);
+            // Check B -> A
+            let b_to_a: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM link_edges le JOIN pages p ON p.page_id = le.source_page_id WHERE p.url = ?1 AND le.target_url = ?2",
+                rusqlite::params![url_b, url_a],
+                |row| row.get(0),
+            ).unwrap_or(0);
 
-                if b_to_a > 0 {
-                    output.push_str("  B -> A: YES (B links to A)\n");
-                } else {
-                    output.push_str("  B -> A: no direct link\n");
-                }
-
-                // Suppress unused variable warning
-                let _ = page_uuid;
+            if b_to_a > 0 {
+                output.push_str("  B -> A: YES (B links to A)\n");
+            } else {
+                output.push_str("  B -> A: no direct link\n");
             }
         } else {
             output.push_str("  A not found in index\n");

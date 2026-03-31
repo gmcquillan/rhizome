@@ -433,15 +433,15 @@ pub fn store_page_entities(
             continue;
         }
 
-        // Upsert entity; if the entity already exists keep whichever has higher confidence.
+        // Upsert entity; on conflict keep the longer display name (likely more specific).
         conn.execute(
             r#"
             INSERT INTO entities (name, entity_type, canonical_name)
             VALUES (?1, ?2, ?3)
             ON CONFLICT(canonical_name, entity_type) DO UPDATE SET
                 name = CASE
-                    WHEN excluded.name > name THEN excluded.name
-                    ELSE name
+                    WHEN LENGTH(excluded.name) > LENGTH(entities.name) THEN excluded.name
+                    ELSE entities.name
                 END
             "#,
             params![entity.name, entity.entity_type, canonical],
@@ -568,11 +568,11 @@ pub fn get_shared_entities(
 ) -> Result<Vec<EntityInfo>> {
     let mut stmt = conn.prepare(
         r#"
-        SELECT e.entity_id, e.name, e.entity_type, COUNT(pe2.page_id) AS page_count
+        SELECT e.entity_id, e.name, e.entity_type,
+               (SELECT COUNT(*) FROM page_entities WHERE entity_id = e.entity_id) AS page_count
         FROM page_entities pe1
         JOIN page_entities pe2 ON pe1.entity_id = pe2.entity_id AND pe2.page_id = ?2
         JOIN entities e ON e.entity_id = pe1.entity_id
-        LEFT JOIN page_entities pe3 ON pe3.entity_id = e.entity_id
         WHERE pe1.page_id = ?1
         GROUP BY e.entity_id
         ORDER BY e.name ASC
