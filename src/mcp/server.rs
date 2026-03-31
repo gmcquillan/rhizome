@@ -668,7 +668,7 @@ impl McpServer {
                 ).unwrap_or(0);
 
                 if a_to_b > 0 {
-                    output.push_str(&format!("  A -> B: YES (A links to B)\n"));
+                    output.push_str("  A -> B: YES (A links to B)\n");
                 } else {
                     output.push_str("  A -> B: no direct link\n");
                 }
