@@ -57,6 +57,33 @@ impl LinkExtractor {
         links.into_iter().collect()
     }
 
+    pub fn extract_links_with_anchors(&self, html: &str, base_url: &str) -> Vec<(String, Option<String>)> {
+        let document = Html::parse_document(html);
+        let selector = Selector::parse("a[href]").unwrap();
+        let base = match Url::parse(base_url) {
+            Ok(u) => u,
+            Err(_) => return Vec::new(),
+        };
+
+        let mut seen = HashSet::new();
+        let mut pairs = Vec::new();
+
+        for element in document.select(&selector) {
+            if let Some(href) = element.value().attr("href") {
+                if let Some(url) = self.resolve_and_filter(&base, href) {
+                    if seen.insert(url.clone()) {
+                        let anchor = element.text().collect::<String>();
+                        let anchor = anchor.trim().to_string();
+                        let anchor = if anchor.is_empty() { None } else { Some(anchor) };
+                        pairs.push((url, anchor));
+                    }
+                }
+            }
+        }
+
+        pairs
+    }
+
     pub fn has_noindex(&self, html: &str) -> bool {
         let document = Html::parse_document(html);
 
@@ -238,6 +265,42 @@ mod tests {
 
         assert!(extractor.has_noindex(html_with_noindex));
         assert!(!extractor.has_noindex(html_without_noindex));
+    }
+
+    #[test]
+    fn test_extract_links_with_anchors() {
+        let html = concat!(
+            "<html><body>",
+            r#"<a href="/page1">First Page</a>"#,
+            r#"<a href="https://example.com/page2">Second Page</a>"#,
+            r#"<a href="https://other.com/page3">Other Site</a>"#,
+            "</body></html>"
+        );
+
+        let extractor =
+            LinkExtractor::new(DomainScope::SameHost, &["https://example.com/".to_string()]);
+
+        let pairs = extractor.extract_links_with_anchors(html, "https://example.com/");
+
+        // page1 should be present with correct anchor
+        let page1 = pairs
+            .iter()
+            .find(|(url, _)| url == "https://example.com/page1");
+        assert!(page1.is_some(), "page1 should be extracted");
+        assert_eq!(page1.unwrap().1.as_deref(), Some("First Page"));
+
+        // page2 should be present with correct anchor
+        let page2 = pairs
+            .iter()
+            .find(|(url, _)| url == "https://example.com/page2");
+        assert!(page2.is_some(), "page2 should be extracted");
+        assert_eq!(page2.unwrap().1.as_deref(), Some("Second Page"));
+
+        // other.com should be filtered out
+        assert!(
+            !pairs.iter().any(|(url, _)| url.contains("other.com")),
+            "other.com should be filtered out"
+        );
     }
 
     #[test]
