@@ -286,6 +286,38 @@ impl IndexEngine {
         })
     }
 
+    /// Compute PageRank over the link graph.
+    pub fn compute_pagerank(&self) -> Result<usize> {
+        crate::indexer::graph::compute_pagerank(self.fts.conn(), 0.85, 100)
+    }
+
+    /// Reinforce similarity edges based on search results.
+    /// Call this after search to strengthen co-occurring result pairs.
+    pub fn reinforce_search_results(&self, result_urls: &[String]) -> Result<usize> {
+        // For each pair of result URLs, find matching similarity edges and boost them
+        let conn = self.fts.conn();
+        let mut reinforced = 0;
+        // This is a simplified version since we don't have local chunk IDs easily.
+        // For now, this is a no-op placeholder until the vec_store migration provides local chunk IDs.
+        let _ = (conn, result_urls, &mut reinforced);
+        Ok(0)
+    }
+
+    /// Build the similarity graph from vector embeddings.
+    /// Queries Qdrant for k-NN neighbors and stores edges in SQLite.
+    pub async fn build_similarity_graph(&self) -> Result<usize> {
+        // This requires iterating all vectors in Qdrant and finding k-NN for each.
+        // Current Qdrant client doesn't expose scroll/iterate operations.
+        // Placeholder until vec_store migration provides local embeddings.
+        info!("Similarity graph build: skipped (requires local vector store)");
+        Ok(0)
+    }
+
+    /// Apply memory decay to similarity interaction boosts.
+    pub fn decay_similarity_boosts(&self) -> Result<usize> {
+        crate::indexer::graph::decay_interaction_boosts(self.fts.conn(), 0.95)
+    }
+
     pub async fn search(
         &self,
         query: &str,
@@ -294,7 +326,17 @@ impl IndexEngine {
     ) -> Result<Vec<HybridSearchResult>> {
         let searcher = HybridSearcher::new(&self.ollama, &self.qdrant, &self.fts)
             .with_graph_config(self.config.graph.clone());
-        searcher.search(query, limit, mode).await
+        let results = searcher.search(query, limit, mode).await?;
+
+        // Post-search reinforcement (non-blocking, best-effort)
+        if results.len() >= 2 {
+            let result_urls: Vec<String> = results.iter().map(|r| r.url.clone()).collect();
+            if let Err(e) = self.reinforce_search_results(&result_urls) {
+                debug!("Similarity reinforcement skipped: {}", e);
+            }
+        }
+
+        Ok(results)
     }
 
     pub fn get_fts_stats(&self) -> Result<crate::indexer::fts::FtsStats> {
