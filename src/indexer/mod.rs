@@ -1,5 +1,6 @@
 pub mod chunker;
 pub mod engine;
+pub mod entity_extractor;
 pub mod fts;
 pub mod graph;
 pub mod ollama;
