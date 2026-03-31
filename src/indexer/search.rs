@@ -35,6 +35,7 @@ pub struct HybridSearchResult {
     pub score: f64,
     pub vector_rank: Option<usize>,
     pub keyword_rank: Option<usize>,
+    pub graph_rank: Option<usize>,
     pub quality_score: f32,
     pub content_simhash: u64,
 }
@@ -43,6 +44,7 @@ pub struct HybridSearcher<'a> {
     ollama: &'a OllamaClient,
     qdrant: &'a QdrantClient,
     fts: &'a FtsIndex,
+    graph_config: Option<crate::config::GraphConfig>,
 }
 
 impl<'a> HybridSearcher<'a> {
@@ -51,7 +53,13 @@ impl<'a> HybridSearcher<'a> {
             ollama,
             qdrant,
             fts,
+            graph_config: None,
         }
+    }
+
+    pub fn with_graph_config(mut self, config: crate::config::GraphConfig) -> Self {
+        self.graph_config = Some(config);
+        self
     }
 
     pub async fn search(
@@ -108,6 +116,7 @@ impl<'a> HybridSearcher<'a> {
                 score: r.score as f64,
                 vector_rank: Some(i + 1),
                 keyword_rank: None,
+                graph_rank: None,
                 quality_score: r.quality_score,
                 content_simhash: r.content_simhash,
             })
@@ -127,6 +136,7 @@ impl<'a> HybridSearcher<'a> {
                 score: -r.rank, // BM25 returns negative scores (lower is better)
                 vector_rank: None,
                 keyword_rank: Some(i + 1),
+                graph_rank: None,
                 quality_score: r.quality_score,
                 content_simhash: r.content_simhash,
             })
@@ -197,8 +207,10 @@ impl<'a> HybridSearcher<'a> {
                     snippet: truncate_snippet(&result.chunk_text, 200),
                     rrf_vector: rrf_score,
                     rrf_keyword: 0.0,
+                    rrf_graph: 0.0,
                     vector_rank: Some(rank + 1),
                     keyword_rank: None,
+                    graph_rank: None,
                     quality_score: result.quality_score,
                     content_simhash: result.content_simhash,
                 });
@@ -237,11 +249,29 @@ impl<'a> HybridSearcher<'a> {
                     snippet: result.snippet.clone(),
                     rrf_vector: 0.0,
                     rrf_keyword: rrf_score,
+                    rrf_graph: 0.0,
                     vector_rank: None,
                     keyword_rank: Some(rank + 1),
+                    graph_rank: None,
                     quality_score: result.quality_score,
                     content_simhash: result.content_simhash,
                 });
+        }
+
+        // Compute graph scores for all URLs
+        let all_urls: Vec<String> = url_scores.keys().cloned().collect();
+        let graph_scores = self.compute_graph_scores(query, &all_urls);
+
+        if !graph_scores.is_empty() {
+            let mut graph_ranked: Vec<(String, f64)> = graph_scores.into_iter().collect();
+            graph_ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+
+            for (rank, (url, _score)) in graph_ranked.iter().enumerate() {
+                if let Some(entry) = url_scores.get_mut(url) {
+                    entry.rrf_graph = 1.0 / (RRF_K + (rank + 1) as f64);
+                    entry.graph_rank = Some(rank + 1);
+                }
+            }
         }
 
         // 5b. Sort by quality-weighted combined RRF score (descending)
@@ -267,6 +297,7 @@ impl<'a> HybridSearcher<'a> {
                     score: final_score,
                     vector_rank: entry.vector_rank,
                     keyword_rank: entry.keyword_rank,
+                    graph_rank: entry.graph_rank,
                     quality_score: entry.quality_score,
                     content_simhash: entry.content_simhash,
                 }
@@ -280,7 +311,72 @@ impl<'a> HybridSearcher<'a> {
         let quality_boost = 0.5 + entry.quality_score as f64;
         let overlap_boost = 1.0 + 0.3 * compute_query_overlap(query, &entry.title, &entry.description);
         let title_boost = compute_title_boost(query, &entry.title);
-        (entry.rrf_vector + entry.rrf_keyword) * quality_boost * overlap_boost * title_boost
+
+        let (primary, secondary) = if entry.rrf_vector >= entry.rrf_keyword {
+            (entry.rrf_vector, entry.rrf_keyword)
+        } else {
+            (entry.rrf_keyword, entry.rrf_vector)
+        };
+        let rrf_combined = primary + 0.5 * secondary + 0.3 * entry.rrf_graph;
+
+        rrf_combined * quality_boost * overlap_boost * title_boost
+    }
+
+    fn compute_graph_scores(&self, query: &str, urls: &[String]) -> HashMap<String, f64> {
+        let config = match &self.graph_config {
+            Some(c) if c.enabled => c,
+            _ => return HashMap::new(),
+        };
+
+        let conn = self.fts.conn();
+        let mut scores = HashMap::new();
+
+        for url in urls {
+            let authority = crate::indexer::graph::get_graph_authority(conn, url).unwrap_or(0.0);
+            let entity_relevance = self.compute_entity_relevance(conn, query, url);
+
+            let graph_score = config.authority_weight * authority
+                + config.entity_weight * entity_relevance;
+
+            if graph_score > 0.0 {
+                scores.insert(url.clone(), graph_score);
+            }
+        }
+
+        scores
+    }
+
+    fn compute_entity_relevance(&self, conn: &rusqlite::Connection, query: &str, url: &str) -> f64 {
+        // Get page_id for URL
+        let page_id: Option<String> = conn.query_row(
+            "SELECT page_id FROM pages WHERE url = ?1",
+            rusqlite::params![url],
+            |row| row.get(0),
+        ).ok();
+
+        let page_id = match page_id {
+            Some(id) => id,
+            None => return 0.0,
+        };
+
+        // Check if any entity on this page matches the query
+        let query_lower = query.to_lowercase();
+        let entities = crate::indexer::entity_extractor::get_page_entities(conn, &page_id)
+            .unwrap_or_default();
+
+        let mut max_relevance = 0.0;
+        for entity in &entities {
+            if entity.name.to_lowercase().contains(&query_lower)
+                || query_lower.contains(&entity.name.to_lowercase())
+            {
+                let relevance = entity.confidence * (1.0 + (entity.mention_count as f64).ln());
+                if relevance > max_relevance {
+                    max_relevance = relevance;
+                }
+            }
+        }
+
+        max_relevance.min(1.0)
     }
 
     /// Suppress near-duplicate results by SimHash Hamming distance.
@@ -320,8 +416,10 @@ struct RrfEntry {
     snippet: String,
     rrf_vector: f64,
     rrf_keyword: f64,
+    rrf_graph: f64,
     vector_rank: Option<usize>,
     keyword_rank: Option<usize>,
+    graph_rank: Option<usize>,
     quality_score: f32,
     content_simhash: u64,
 }

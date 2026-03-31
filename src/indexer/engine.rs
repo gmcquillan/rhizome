@@ -292,7 +292,8 @@ impl IndexEngine {
         limit: usize,
         mode: SearchMode,
     ) -> Result<Vec<HybridSearchResult>> {
-        let searcher = HybridSearcher::new(&self.ollama, &self.qdrant, &self.fts);
+        let searcher = HybridSearcher::new(&self.ollama, &self.qdrant, &self.fts)
+            .with_graph_config(self.config.graph.clone());
         searcher.search(query, limit, mode).await
     }
 
