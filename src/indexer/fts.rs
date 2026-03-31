@@ -402,6 +402,11 @@ impl FtsIndex {
             .execute("INSERT INTO pages_fts(pages_fts) VALUES('rebuild')", [])?;
         Ok(())
     }
+
+    /// Expose the underlying connection for use by sibling modules (e.g. graph).
+    pub fn conn(&self) -> &Connection {
+        &self.conn
+    }
 }
 
 /// Prepare a search query for FTS5.

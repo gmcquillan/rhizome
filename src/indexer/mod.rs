@@ -1,6 +1,7 @@
 pub mod chunker;
 pub mod engine;
 pub mod fts;
+pub mod graph;
 pub mod ollama;
 pub mod qdrant;
 pub mod search;
