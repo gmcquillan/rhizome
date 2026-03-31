@@ -334,6 +334,11 @@ impl IndexEngine {
     pub async fn get_vector_stats(&self) -> Result<crate::indexer::qdrant::CollectionStats> {
         self.qdrant.get_stats().await
     }
+
+    /// Get a reference to the FTS index connection for direct graph queries.
+    pub fn fts_conn(&self) -> &rusqlite::Connection {
+        self.fts.conn()
+    }
 }
 
 #[derive(Debug)]

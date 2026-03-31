@@ -254,6 +254,70 @@ impl McpServer {
                     "required": ["url", "profile"]
                 }),
             },
+            Tool {
+                name: "graph_explore".to_string(),
+                description: "Explore the graph neighborhood of a URL. Returns backlinks, outlinks, associated entities, and/or similar pages depending on the selected layer.".to_string(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "url": {
+                            "type": "string",
+                            "description": "The URL to explore"
+                        },
+                        "depth": {
+                            "type": "integer",
+                            "description": "How many hops to explore (default: 1, max: 3)",
+                            "default": 1,
+                            "minimum": 1,
+                            "maximum": 3
+                        },
+                        "layer": {
+                            "type": "string",
+                            "enum": ["links", "entities", "similar", "all"],
+                            "description": "Which graph layer to explore: 'links' (link graph), 'entities' (entity graph), 'similar' (similarity graph), or 'all'",
+                            "default": "all"
+                        }
+                    },
+                    "required": ["url"]
+                }),
+            },
+            Tool {
+                name: "find_connections".to_string(),
+                description: "Find connections between two URLs, including direct links and shared entities.".to_string(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "url_a": {
+                            "type": "string",
+                            "description": "The first URL"
+                        },
+                        "url_b": {
+                            "type": "string",
+                            "description": "The second URL"
+                        }
+                    },
+                    "required": ["url_a", "url_b"]
+                }),
+            },
+            Tool {
+                name: "related_entities".to_string(),
+                description: "Search for named entities (concepts, organisations, technologies, etc.) and the pages they appear on.".to_string(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "Search term to match against entity names"
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "description": "Maximum number of entities to return (default: 10)",
+                            "default": 10
+                        }
+                    },
+                    "required": ["query"]
+                }),
+            },
         ];
 
         let result = ToolsListResult { tools };
@@ -270,6 +334,9 @@ impl McpServer {
             "search" => self.tool_search(call_params.arguments).await,
             "get_stats" => self.tool_get_stats().await,
             "add_seed" => self.tool_add_seed(call_params.arguments),
+            "graph_explore" => self.tool_graph_explore(call_params.arguments).await,
+            "find_connections" => self.tool_find_connections(call_params.arguments).await,
+            "related_entities" => self.tool_related_entities(call_params.arguments).await,
             _ => Err(anyhow!("Unknown tool: {}", call_params.name)),
         };
 
@@ -418,6 +485,295 @@ impl McpServer {
             self.config.ollama_url,
             self.config.qdrant_url,
         );
+
+        Ok(vec![ToolContent::text(output)])
+    }
+
+    async fn tool_graph_explore(&mut self, args: Option<Value>) -> Result<Vec<ToolContent>> {
+        let engine = match self.get_engine().await {
+            Some(e) => e,
+            None => return Err(anyhow!("Search index not available.")),
+        };
+
+        let args = args.unwrap_or(json!({}));
+
+        let url = args
+            .get("url")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("Missing required parameter: url"))?;
+
+        let depth = args
+            .get("depth")
+            .and_then(|v| v.as_u64())
+            .map(|v| (v as usize).min(3))
+            .unwrap_or(1);
+
+        let layer = args
+            .get("layer")
+            .and_then(|v| v.as_str())
+            .unwrap_or("all");
+
+        let conn = engine.fts_conn();
+
+        // Look up page_id for the URL (needed for outlinks)
+        let page_id_result: Result<String, rusqlite::Error> = conn.query_row(
+            "SELECT page_id FROM pages WHERE url = ?1",
+            rusqlite::params![url],
+            |row| row.get(0),
+        );
+
+        let mut output = format!("Graph neighborhood of: {}\nDepth: {}, Layer: {}\n\n", url, depth, layer);
+
+        let show_links = layer == "links" || layer == "all";
+        let show_entities = layer == "entities" || layer == "all";
+
+        // Link layer
+        if show_links {
+            output.push_str("=== Link Graph ===\n\n");
+
+            // Backlinks
+            match crate::indexer::graph::get_backlinks(conn, url, 20) {
+                Ok(backlinks) if !backlinks.is_empty() => {
+                    output.push_str(&format!("Backlinks ({}):\n", backlinks.len()));
+                    for bl in &backlinks {
+                        let anchor = bl.anchor_text.as_deref().unwrap_or("(no anchor)");
+                        output.push_str(&format!("  <- {} [{}]\n     \"{}\"\n", bl.source_url, bl.source_title, anchor));
+                    }
+                    output.push('\n');
+                }
+                Ok(_) => {
+                    output.push_str("Backlinks: none found\n\n");
+                }
+                Err(e) => {
+                    output.push_str(&format!("Backlinks: error querying ({e})\n\n"));
+                }
+            }
+
+            // Outlinks (requires page_id)
+            match &page_id_result {
+                Ok(page_id_str) => {
+                    if let Ok(page_id) = page_id_str.parse::<uuid::Uuid>() {
+                        match crate::indexer::graph::get_outlinks(conn, page_id, 20) {
+                            Ok(outlinks) if !outlinks.is_empty() => {
+                                output.push_str(&format!("Outlinks ({}):\n", outlinks.len()));
+                                for ol in &outlinks {
+                                    let anchor = ol.anchor_text.as_deref().unwrap_or("(no anchor)");
+                                    let title = ol.target_title.as_deref().unwrap_or("(not indexed)");
+                                    output.push_str(&format!("  -> {} [{}]\n     \"{}\"\n", ol.target_url, title, anchor));
+                                }
+                                output.push('\n');
+                            }
+                            Ok(_) => {
+                                output.push_str("Outlinks: none found\n\n");
+                            }
+                            Err(e) => {
+                                output.push_str(&format!("Outlinks: error querying ({e})\n\n"));
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    output.push_str("Outlinks: URL not found in index\n\n");
+                }
+            }
+
+            // Depth > 1: note limitation
+            if depth > 1 {
+                output.push_str("(Note: multi-hop expansion not yet implemented; showing depth 1)\n\n");
+            }
+        }
+
+        // Entity layer
+        if show_entities {
+            output.push_str("=== Entity Graph ===\n\n");
+            match &page_id_result {
+                Ok(page_id_str) => {
+                    match crate::indexer::entity_extractor::get_page_entities(conn, page_id_str) {
+                        Ok(entities) if !entities.is_empty() => {
+                            output.push_str(&format!("Entities ({}):\n", entities.len()));
+                            for e in &entities {
+                                output.push_str(&format!(
+                                    "  - {} [{}] (mentions: {}, confidence: {:.2})\n",
+                                    e.name, e.entity_type, e.mention_count, e.confidence
+                                ));
+                            }
+                            output.push('\n');
+                        }
+                        Ok(_) => {
+                            output.push_str("Entities: none found\n\n");
+                        }
+                        Err(e) => {
+                            output.push_str(&format!("Entities: error querying ({e})\n\n"));
+                        }
+                    }
+                }
+                Err(_) => {
+                    output.push_str("Entities: URL not found in index\n\n");
+                }
+            }
+        }
+
+        // Similarity layer
+        if layer == "similar" || layer == "all" {
+            output.push_str("=== Similarity Graph ===\n");
+            output.push_str("(Similarity graph not populated — run 'rhizome build-similarity' to populate)\n\n");
+        }
+
+        Ok(vec![ToolContent::text(output)])
+    }
+
+    async fn tool_find_connections(&mut self, args: Option<Value>) -> Result<Vec<ToolContent>> {
+        let engine = match self.get_engine().await {
+            Some(e) => e,
+            None => return Err(anyhow!("Search index not available.")),
+        };
+
+        let args = args.unwrap_or(json!({}));
+
+        let url_a = args
+            .get("url_a")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("Missing required parameter: url_a"))?;
+
+        let url_b = args
+            .get("url_b")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("Missing required parameter: url_b"))?;
+
+        let conn = engine.fts_conn();
+
+        let mut output = format!("Connections between:\n  A: {}\n  B: {}\n\n", url_a, url_b);
+
+        // Look up page IDs for both URLs
+        let page_id_a: Option<String> = conn.query_row(
+            "SELECT page_id FROM pages WHERE url = ?1",
+            rusqlite::params![url_a],
+            |row| row.get(0),
+        ).ok();
+
+        let page_id_b: Option<String> = conn.query_row(
+            "SELECT page_id FROM pages WHERE url = ?1",
+            rusqlite::params![url_b],
+            |row| row.get(0),
+        ).ok();
+
+        // Check direct link A -> B
+        output.push_str("=== Direct Links ===\n\n");
+        if let Some(ref pid_a) = page_id_a {
+            if let Ok(page_uuid) = pid_a.parse::<uuid::Uuid>() {
+                let a_to_b: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM link_edges WHERE source_page_id = ?1 AND target_url = ?2",
+                    rusqlite::params![pid_a, url_b],
+                    |row| row.get(0),
+                ).unwrap_or(0);
+
+                if a_to_b > 0 {
+                    output.push_str(&format!("  A -> B: YES (A links to B)\n"));
+                } else {
+                    output.push_str("  A -> B: no direct link\n");
+                }
+
+                // Check B -> A
+                let b_to_a: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM link_edges le JOIN pages p ON p.page_id = le.source_page_id WHERE p.url = ?1 AND le.target_url = ?2",
+                    rusqlite::params![url_b, url_a],
+                    |row| row.get(0),
+                ).unwrap_or(0);
+
+                if b_to_a > 0 {
+                    output.push_str("  B -> A: YES (B links to A)\n");
+                } else {
+                    output.push_str("  B -> A: no direct link\n");
+                }
+
+                // Suppress unused variable warning
+                let _ = page_uuid;
+            }
+        } else {
+            output.push_str("  A not found in index\n");
+        }
+        output.push('\n');
+
+        // Shared entities
+        output.push_str("=== Shared Entities ===\n\n");
+        match (page_id_a.as_deref(), page_id_b.as_deref()) {
+            (Some(pid_a), Some(pid_b)) => {
+                match crate::indexer::entity_extractor::get_shared_entities(conn, pid_a, pid_b) {
+                    Ok(shared) if !shared.is_empty() => {
+                        output.push_str(&format!("Shared entities ({}):\n", shared.len()));
+                        for e in &shared {
+                            output.push_str(&format!("  - {} [{}]\n", e.name, e.entity_type));
+                        }
+                        output.push('\n');
+                    }
+                    Ok(_) => {
+                        output.push_str("No shared entities found.\n\n");
+                    }
+                    Err(e) => {
+                        output.push_str(&format!("Error querying shared entities: {e}\n\n"));
+                    }
+                }
+            }
+            _ => {
+                output.push_str("One or both URLs not found in index; cannot compare entities.\n\n");
+            }
+        }
+
+        Ok(vec![ToolContent::text(output)])
+    }
+
+    async fn tool_related_entities(&mut self, args: Option<Value>) -> Result<Vec<ToolContent>> {
+        let engine = match self.get_engine().await {
+            Some(e) => e,
+            None => return Err(anyhow!("Search index not available.")),
+        };
+
+        let args = args.unwrap_or(json!({}));
+
+        let query = args
+            .get("query")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("Missing required parameter: query"))?;
+
+        let limit = args
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .map(|v| (v as usize).min(100))
+            .unwrap_or(10);
+
+        let conn = engine.fts_conn();
+
+        let entities = crate::indexer::entity_extractor::search_entities(conn, query, limit)?;
+
+        if entities.is_empty() {
+            return Ok(vec![ToolContent::text(format!(
+                "No entities found matching: {}",
+                query
+            ))]);
+        }
+
+        let mut output = format!("Entities matching '{}' ({} found):\n\n", query, entities.len());
+
+        for entity in &entities {
+            output.push_str(&format!(
+                "{} [{}] — {} page(s)\n",
+                entity.name, entity.entity_type, entity.page_count
+            ));
+
+            // Get pages for this entity (up to 5 per entity)
+            match crate::indexer::entity_extractor::get_pages_for_entity(conn, entity.entity_id, 5) {
+                Ok(pages) if !pages.is_empty() => {
+                    for page in &pages {
+                        output.push_str(&format!(
+                            "  - {} ({})\n",
+                            page.title, page.url
+                        ));
+                    }
+                }
+                _ => {}
+            }
+            output.push('\n');
+        }
 
         Ok(vec![ToolContent::text(output)])
     }
