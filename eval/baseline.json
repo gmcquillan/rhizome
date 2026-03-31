@@ -1,40 +1,40 @@
 {
   "aggregate": {
-    "mean_mrr": 0.75,
-    "mean_ndcg_at_10": 0.45360772693914464,
-    "mean_precision_at_10": 0.22000000000000003,
+    "mean_mrr": 1.0,
+    "mean_ndcg_at_10": 0.8950398291087373,
+    "mean_precision_at_10": 0.44000000000000006,
     "mean_success_at_10": 1.0,
     "num_queries": 5
   },
   "per_query": {
-    "ai": {
-      "mrr": 1.0,
-      "ndcg_at_10": 0.6387878864795979,
-      "precision_at_10": 0.1,
-      "success_at_10": 1.0
-    },
-    "politics": {
-      "mrr": 0.25,
-      "ndcg_at_10": 0.17626766470116953,
-      "precision_at_10": 0.2,
-      "success_at_10": 1.0
-    },
     "fark_news": {
-      "mrr": 0.5,
-      "ndcg_at_10": 0.1960380646996401,
-      "precision_at_10": 0.2,
+      "mrr": 1.0,
+      "ndcg_at_10": 0.8878515447330427,
+      "precision_at_10": 0.5,
       "success_at_10": 1.0
     },
     "tech_news": {
       "mrr": 1.0,
-      "ndcg_at_10": 0.48677006001260054,
-      "precision_at_10": 0.3,
+      "ndcg_at_10": 0.9647168261533763,
+      "precision_at_10": 0.5,
+      "success_at_10": 1.0
+    },
+    "politics": {
+      "mrr": 1.0,
+      "ndcg_at_10": 0.9961473786250183,
+      "precision_at_10": 0.7,
       "success_at_10": 1.0
     },
     "privacy": {
       "mrr": 1.0,
-      "ndcg_at_10": 0.7701749588027154,
-      "precision_at_10": 0.3,
+      "ndcg_at_10": 0.9876955095526512,
+      "precision_at_10": 0.4,
+      "success_at_10": 1.0
+    },
+    "ai": {
+      "mrr": 1.0,
+      "ndcg_at_10": 0.6387878864795979,
+      "precision_at_10": 0.1,
       "success_at_10": 1.0
     }
   }
