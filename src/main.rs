@@ -363,6 +363,19 @@ async fn main() -> Result<()> {
             println!("Chunks created:  {}", stats.chunks_created);
             println!("FTS documents:   {}", stats.fts_documents);
             println!("Vector points:   {}", stats.vector_points);
+
+            // Build graph layers
+            println!("\nBuilding graph layers...");
+            match engine.compute_pagerank() {
+                Ok(n) => println!("PageRank computed for {} pages", n),
+                Err(e) => eprintln!("Warning: PageRank computation failed: {}", e),
+            }
+
+            match engine.build_similarity_graph().await {
+                Ok(n) if n > 0 => println!("Similarity graph: {} edges created", n),
+                Ok(_) => println!("Similarity graph: skipped (no local vectors)"),
+                Err(e) => eprintln!("Warning: Similarity graph build failed: {}", e),
+            }
         }
 
         Commands::Search {
@@ -802,6 +815,18 @@ async fn main() -> Result<()> {
             println!("Pages crawled:  {}", crawl_stats.pages_crawled);
             println!("Pages indexed:  {}", index_stats.pages_indexed);
             println!("Chunks created: {}", index_stats.chunks_created);
+
+            // Build graph layers
+            match index_engine.compute_pagerank() {
+                Ok(n) => println!("PageRank computed for {} pages", n),
+                Err(e) => eprintln!("Warning: PageRank computation failed: {}", e),
+            }
+
+            match index_engine.build_similarity_graph().await {
+                Ok(n) if n > 0 => println!("Similarity graph: {} edges created", n),
+                Ok(_) => {},
+                Err(e) => eprintln!("Warning: Similarity graph build failed: {}", e),
+            }
         }
     }
 
