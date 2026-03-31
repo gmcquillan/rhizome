@@ -3,6 +3,7 @@ use crate::crawler::link_extractor::{DomainScope, LinkExtractor};
 use crate::crawler::ContentStorage;
 use crate::indexer::chunker::Chunker;
 use crate::indexer::fts::{FtsDocument, FtsIndex};
+use crate::indexer::entity_extractor;
 use crate::indexer::graph;
 use crate::indexer::ollama::OllamaClient;
 use crate::indexer::qdrant::{IndexedChunk, QdrantClient};
@@ -225,6 +226,22 @@ impl IndexEngine {
             &structured_links,
         ) {
             warn!("Failed to store link edges for {}: {}", url, e);
+        }
+
+        // Extract and store entities (graph layer 2)
+        let entities = entity_extractor::extract_entities_heuristic(
+            &extracted.title,
+            &extracted.headings,
+            &extracted.content,
+        );
+        if !entities.is_empty() {
+            if let Err(e) = entity_extractor::store_page_entities(
+                self.fts.conn(),
+                &page_id.to_string(),
+                &entities,
+            ) {
+                warn!("Failed to store entities for {}: {}", url, e);
+            }
         }
 
         // Prepend description to content before chunking so it enters chunk #0
