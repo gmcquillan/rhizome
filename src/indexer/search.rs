@@ -1,6 +1,6 @@
 use crate::indexer::fts::{FtsIndex, FtsSearchResult};
 use crate::indexer::ollama::OllamaClient;
-use crate::indexer::qdrant::{QdrantClient, SearchResult as VectorSearchResult};
+use crate::indexer::vec_store::{SearchResult as VectorSearchResult, VecStore};
 use anyhow::Result;
 use std::collections::HashMap;
 use tracing::debug;
@@ -42,16 +42,16 @@ pub struct HybridSearchResult {
 
 pub struct HybridSearcher<'a> {
     ollama: &'a OllamaClient,
-    qdrant: &'a QdrantClient,
+    vec_store: &'a VecStore<'a>,
     fts: &'a FtsIndex,
     graph_config: Option<crate::config::GraphConfig>,
 }
 
 impl<'a> HybridSearcher<'a> {
-    pub fn new(ollama: &'a OllamaClient, qdrant: &'a QdrantClient, fts: &'a FtsIndex) -> Self {
+    pub fn new(ollama: &'a OllamaClient, vec_store: &'a VecStore<'a>, fts: &'a FtsIndex) -> Self {
         Self {
             ollama,
-            qdrant,
+            vec_store,
             fts,
             graph_config: None,
         }
@@ -149,7 +149,7 @@ impl<'a> HybridSearcher<'a> {
         limit: usize,
     ) -> Result<Vec<VectorSearchResult>> {
         let embedding = self.ollama.embed_query(query).await?;
-        self.qdrant.search(&embedding, limit).await
+        self.vec_store.search(&embedding, limit)
     }
 
     fn keyword_search_raw(&self, query: &str, limit: usize) -> Result<Vec<FtsSearchResult>> {
@@ -307,11 +307,14 @@ impl<'a> HybridSearcher<'a> {
 
     /// Compute the final boosted score for an RRF entry.
     /// Combines quality boost, query-overlap boost, and title-match boost.
+    /// Pages appearing in both vector and keyword results get a bonus,
+    /// but pages appearing in only one aren't penalized.
     fn compute_final_score(entry: &RrfEntry, query: &str) -> f64 {
         let quality_boost = 0.5 + entry.quality_score as f64;
         let overlap_boost = 1.0 + 0.3 * compute_query_overlap(query, &entry.title, &entry.description);
         let title_boost = compute_title_boost(query, &entry.title);
 
+        // Use the stronger signal as the base, with a bonus for appearing in both
         let (primary, secondary) = if entry.rrf_vector >= entry.rrf_keyword {
             (entry.rrf_vector, entry.rrf_keyword)
         } else {

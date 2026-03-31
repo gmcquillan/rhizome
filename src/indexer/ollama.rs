@@ -215,6 +215,158 @@ impl OllamaClient {
     pub fn embedding_dimension(&self) -> usize {
         EMBEDDING_DIMENSION
     }
+
+    /// Classify content using a small LLM to determine if it's worth embedding.
+    pub async fn classify_content(
+        &self,
+        triage_model: &str,
+        title: &str,
+        content_preview: &str,
+    ) -> Result<ContentClass> {
+        let url = format!("{}/api/generate", self.base_url);
+
+        // Binary classification: is this authored informative content?
+        let prompt = format!(
+            "Is this web page an article, tutorial, or documentation written to inform the reader? \
+             Answer YES or NO.\n\
+             \n\
+             YES examples: news articles, blog posts, tutorials, technical docs, essays, research summaries\n\
+             NO examples: forum discussions, comment threads, link listings, privacy policies, login pages\n\
+             \n\
+             Title: {}\n\
+             Content: {}\n\
+             \n\
+             Answer:",
+            title, content_preview
+        );
+
+        #[derive(Serialize)]
+        struct GenerateRequest {
+            model: String,
+            prompt: String,
+            stream: bool,
+        }
+
+        #[derive(Deserialize)]
+        struct GenerateResponse {
+            response: String,
+        }
+
+        let request = GenerateRequest {
+            model: triage_model.to_string(),
+            prompt,
+            stream: false,
+        };
+
+        let response = self
+            .client
+            .post(&url)
+            .json(&request)
+            .timeout(Duration::from_secs(60))
+            .send()
+            .await?;
+
+        if !response.status().is_success() {
+            return Ok(ContentClass::Discussion); // Safe default: FTS only
+        }
+
+        let result: GenerateResponse = response.json().await?;
+        let text = result.response.trim().to_uppercase();
+
+        if text.contains("YES") {
+            Ok(ContentClass::Informative)
+        } else {
+            // LLM said NO — use heuristics to sub-classify
+            Ok(ContentClass::classify_non_informative(title, content_preview))
+        }
+    }
+
+    /// Check if a specific model is available in Ollama.
+    pub async fn is_model_available(&self, model: &str) -> Result<bool> {
+        let url = format!("{}/api/tags", self.base_url);
+        let response = self.client.get(&url).send().await?;
+
+        if !response.status().is_success() {
+            return Ok(false);
+        }
+
+        #[derive(Deserialize)]
+        struct ModelList {
+            models: Vec<ModelInfo>,
+        }
+
+        #[derive(Deserialize)]
+        struct ModelInfo {
+            name: String,
+        }
+
+        let models: ModelList = response.json().await?;
+        Ok(models
+            .models
+            .iter()
+            .any(|m| m.name == model || m.name.starts_with(&format!("{}:", model))))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContentClass {
+    Informative,  // Articles, tutorials, docs → embed + FTS
+    Discussion,   // Forum threads, comments → FTS only
+    Data,         // Listings, tag pages → FTS only
+    Dross,        // Navigation, legal, chrome → skip entirely
+}
+
+impl ContentClass {
+    /// For the 4-way eval golden set — parses explicit class names from LLM output.
+    pub fn from_response(text: &str) -> Self {
+        if text.contains("INFORMATIVE") {
+            Self::Informative
+        } else if text.contains("DISCUSSION") {
+            Self::Discussion
+        } else if text.contains("DATA") {
+            Self::Data
+        } else if text.contains("DROSS") {
+            Self::Dross
+        } else {
+            Self::Discussion
+        }
+    }
+
+    /// Heuristic sub-classification for pages the LLM said are NOT discussions.
+    /// Uses title and content signals to bucket into Informative, Data, or Dross.
+    pub fn classify_non_informative(title: &str, content: &str) -> Self {
+        let title_lower = title.to_lowercase();
+        let content_lower = content.to_lowercase();
+
+        // Dross signals: legal/policy/chrome pages
+        let dross_signals = [
+            "privacy policy",
+            "terms of use",
+            "terms of service",
+            "cookie policy",
+            "legal",
+            "accessibility",
+            "subscribe",
+            "sign up",
+            "log in",
+            "frequently asked questions",
+        ];
+        for signal in &dross_signals {
+            if title_lower.contains(signal) || content_lower.starts_with(signal) {
+                return Self::Dross;
+            }
+        }
+
+        // Data signals: many links, structured listings
+        let link_density = content.matches("http").count();
+        let has_numbered_list = content.contains("1.") && content.contains("2.");
+        if link_density > 5 || (has_numbered_list && link_density > 2) {
+            return Self::Data;
+        }
+
+        // Default: Discussion (safe FTS-only bucket)
+        Self::Discussion
+    }
 }
 
 #[cfg(test)]
@@ -240,5 +392,28 @@ mod tests {
         let client = OllamaClient::new("http://localhost:99999", "nomic-embed-text");
         let result = client.check_health().await.unwrap();
         assert!(!result);
+    }
+
+    #[test]
+    fn test_content_class_from_response() {
+        assert_eq!(ContentClass::from_response("INFORMATIVE"), ContentClass::Informative);
+        assert_eq!(ContentClass::from_response("DISCUSSION"), ContentClass::Discussion);
+        assert_eq!(ContentClass::from_response("DATA"), ContentClass::Data);
+        assert_eq!(ContentClass::from_response("DROSS"), ContentClass::Dross);
+
+        // LLM may include extra text around the label
+        assert_eq!(ContentClass::from_response("The classification is INFORMATIVE."), ContentClass::Informative);
+        assert_eq!(ContentClass::from_response("This is a DISCUSSION page"), ContentClass::Discussion);
+
+        // Unknown response defaults to Discussion (safe FTS-only)
+        assert_eq!(ContentClass::from_response("I'm not sure"), ContentClass::Discussion);
+        assert_eq!(ContentClass::from_response(""), ContentClass::Discussion);
+    }
+
+    #[test]
+    fn test_content_class_priority_order() {
+        // If multiple labels appear, first match wins (INFORMATIVE > DISCUSSION > DATA > DROSS)
+        assert_eq!(ContentClass::from_response("INFORMATIVE and DISCUSSION"), ContentClass::Informative);
+        assert_eq!(ContentClass::from_response("DISCUSSION and DATA"), ContentClass::Discussion);
     }
 }

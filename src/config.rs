@@ -33,8 +33,24 @@ pub struct IndexConfig {
     pub ollama_url: String,
     #[serde(default = "default_embedding_model")]
     pub embedding_model: String,
-    #[serde(default = "default_qdrant_url")]
-    pub qdrant_url: String,
+    #[serde(default = "default_triage_model")]
+    pub triage_model: String,
+    #[serde(default = "default_min_quality_for_embedding")]
+    pub min_quality_for_embedding: f32,
+    #[serde(default = "default_min_content_length_for_embedding")]
+    pub min_content_length_for_embedding: usize,
+    #[serde(default = "default_enable_triage")]
+    pub enable_triage: bool,
+    #[serde(default = "default_max_chunks_per_page")]
+    pub max_chunks_per_page: usize,
+    #[serde(default = "default_bm25_weight_url")]
+    pub bm25_weight_url: f64,
+    #[serde(default = "default_bm25_weight_title")]
+    pub bm25_weight_title: f64,
+    #[serde(default = "default_bm25_weight_description")]
+    pub bm25_weight_description: f64,
+    #[serde(default = "default_bm25_weight_content")]
+    pub bm25_weight_content: f64,
     #[serde(default)]
     pub graph: GraphConfig,
 }
@@ -51,10 +67,33 @@ pub struct GraphConfig {
     pub cohesion_weight: f64,
 }
 
+/// Peer node configuration for cooperative search.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerConfig {
+    pub name: String,
+    pub url: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerConfig {
     #[serde(default = "default_transport")]
     pub transport: String,
+    #[serde(default = "default_http_port")]
+    pub http_port: u16,
+    #[serde(default)]
+    pub node_name: String,
+    #[serde(default)]
+    pub peers: Vec<PeerConfig>,
+    /// Port for the Hypha P2P node (QUIC).
+    #[serde(default = "default_hypha_port")]
+    pub hypha_port: u16,
+    /// Enable the Hypha P2P node for peer search.
+    #[serde(default)]
+    pub hypha_enabled: bool,
+}
+
+fn default_hypha_port() -> u16 {
+    4433
 }
 
 fn default_user_agent() -> String {
@@ -89,8 +128,40 @@ fn default_embedding_model() -> String {
     "nomic-embed-text".to_string()
 }
 
-fn default_qdrant_url() -> String {
-    "http://localhost:6334".to_string()
+fn default_triage_model() -> String {
+    "qwen2:1.5b".to_string()
+}
+
+fn default_min_quality_for_embedding() -> f32 {
+    0.5
+}
+
+fn default_min_content_length_for_embedding() -> usize {
+    500
+}
+
+fn default_enable_triage() -> bool {
+    false
+}
+
+fn default_max_chunks_per_page() -> usize {
+    50
+}
+
+fn default_bm25_weight_url() -> f64 {
+    1.0
+}
+
+fn default_bm25_weight_title() -> f64 {
+    5.0
+}
+
+fn default_bm25_weight_description() -> f64 {
+    2.0
+}
+
+fn default_bm25_weight_content() -> f64 {
+    1.0
 }
 
 fn default_transport() -> String {
@@ -131,7 +202,15 @@ impl Default for IndexConfig {
         Self {
             ollama_url: default_ollama_url(),
             embedding_model: default_embedding_model(),
-            qdrant_url: default_qdrant_url(),
+            triage_model: default_triage_model(),
+            min_quality_for_embedding: default_min_quality_for_embedding(),
+            min_content_length_for_embedding: default_min_content_length_for_embedding(),
+            enable_triage: default_enable_triage(),
+            max_chunks_per_page: default_max_chunks_per_page(),
+            bm25_weight_url: default_bm25_weight_url(),
+            bm25_weight_title: default_bm25_weight_title(),
+            bm25_weight_description: default_bm25_weight_description(),
+            bm25_weight_content: default_bm25_weight_content(),
             graph: GraphConfig::default(),
         }
     }
@@ -148,10 +227,19 @@ impl Default for GraphConfig {
     }
 }
 
+fn default_http_port() -> u16 {
+    7890
+}
+
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             transport: default_transport(),
+            http_port: default_http_port(),
+            node_name: String::new(),
+            peers: Vec::new(),
+            hypha_port: default_hypha_port(),
+            hypha_enabled: false,
         }
     }
 }
@@ -182,7 +270,6 @@ impl Config {
     ///   RHIZOME_MAX_RETRIES      -> crawler.max_retries
     ///   RHIZOME_OLLAMA_URL       -> index.ollama_url
     ///   RHIZOME_EMBEDDING_MODEL  -> index.embedding_model
-    ///   RHIZOME_QDRANT_URL       -> index.qdrant_url
     ///   RHIZOME_TRANSPORT        -> server.transport
     ///   RHIZOME_DATA_DIR         -> overrides data directory
     fn apply_env_overrides(&mut self) {
@@ -220,11 +307,59 @@ impl Config {
         if let Ok(v) = std::env::var("RHIZOME_EMBEDDING_MODEL") {
             self.index.embedding_model = v;
         }
-        if let Ok(v) = std::env::var("RHIZOME_QDRANT_URL") {
-            self.index.qdrant_url = v;
+        if let Ok(v) = std::env::var("RHIZOME_TRIAGE_MODEL") {
+            self.index.triage_model = v;
+        }
+        if let Ok(v) = std::env::var("RHIZOME_MIN_QUALITY_FOR_EMBEDDING") {
+            if let Ok(n) = v.parse() {
+                self.index.min_quality_for_embedding = n;
+            }
+        }
+        if let Ok(v) = std::env::var("RHIZOME_MIN_CONTENT_LENGTH_FOR_EMBEDDING") {
+            if let Ok(n) = v.parse() {
+                self.index.min_content_length_for_embedding = n;
+            }
+        }
+        if let Ok(v) = std::env::var("RHIZOME_ENABLE_TRIAGE") {
+            if let Ok(b) = v.parse() {
+                self.index.enable_triage = b;
+            }
+        }
+        if let Ok(v) = std::env::var("RHIZOME_MAX_CHUNKS_PER_PAGE") {
+            if let Ok(n) = v.parse() {
+                self.index.max_chunks_per_page = n;
+            }
+        }
+        if let Ok(v) = std::env::var("RHIZOME_BM25_WEIGHT_URL") {
+            if let Ok(n) = v.parse() {
+                self.index.bm25_weight_url = n;
+            }
+        }
+        if let Ok(v) = std::env::var("RHIZOME_BM25_WEIGHT_TITLE") {
+            if let Ok(n) = v.parse() {
+                self.index.bm25_weight_title = n;
+            }
+        }
+        if let Ok(v) = std::env::var("RHIZOME_BM25_WEIGHT_DESCRIPTION") {
+            if let Ok(n) = v.parse() {
+                self.index.bm25_weight_description = n;
+            }
+        }
+        if let Ok(v) = std::env::var("RHIZOME_BM25_WEIGHT_CONTENT") {
+            if let Ok(n) = v.parse() {
+                self.index.bm25_weight_content = n;
+            }
         }
         if let Ok(v) = std::env::var("RHIZOME_TRANSPORT") {
             self.server.transport = v;
+        }
+        if let Ok(v) = std::env::var("RHIZOME_HTTP_PORT") {
+            if let Ok(n) = v.parse() {
+                self.server.http_port = n;
+            }
+        }
+        if let Ok(v) = std::env::var("RHIZOME_NODE_NAME") {
+            self.server.node_name = v;
         }
     }
 
@@ -258,5 +393,9 @@ impl Config {
 
     pub fn seeds_db_path() -> PathBuf {
         Self::data_dir().join("seeds.db")
+    }
+
+    pub fn remotes_dir() -> PathBuf {
+        Self::data_dir().join("remotes")
     }
 }

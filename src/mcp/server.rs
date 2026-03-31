@@ -357,8 +357,8 @@ impl McpServer {
             Some(e) => e,
             None => {
                 return Err(anyhow!(
-                "Search index not available. Ensure Qdrant and Ollama are running, then try again."
-            ))
+                "Search index not available. Ensure Ollama is running, then try again."
+                ))
             }
         };
 
@@ -460,13 +460,13 @@ impl McpServer {
             Some(e) => e,
             None => {
                 return Err(anyhow!(
-                "Search index not available. Ensure Qdrant and Ollama are running, then try again."
-            ))
+                "Search index not available. Ensure Ollama is running, then try again."
+                ))
             }
         };
 
         let fts_stats = engine.get_fts_stats()?;
-        let vector_stats = engine.get_vector_stats().await?;
+        let vec_stats = engine.get_vec_stats()?;
 
         let output = format!(
             "Rhizome Index Statistics\n\
@@ -475,15 +475,13 @@ impl McpServer {
              - Documents indexed: {}\n\
              - Total content size: {} bytes\n\n\
              Vector Search:\n\
-             - Points in collection: {}\n\n\
+             - Chunk vectors: {}\n\n\
              Services:\n\
-             - Ollama: {}\n\
-             - Qdrant: {}",
+             - Ollama: {}",
             fts_stats.document_count,
             fts_stats.total_content_length,
-            vector_stats.points_count,
+            vec_stats.chunk_count,
             self.config.ollama_url,
-            self.config.qdrant_url,
         );
 
         Ok(vec![ToolContent::text(output)])

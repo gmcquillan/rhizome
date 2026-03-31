@@ -1,0 +1,6 @@
+# query_id    query text
+tech_news     latest tech news
+ai            AI artificial intelligence
+privacy       privacy security
+fark_news     funny weird news
+politics      political news analysis

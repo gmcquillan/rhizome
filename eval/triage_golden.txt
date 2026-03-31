@@ -1,0 +1,31 @@
+# Triage classification golden set
+# Format: expected_class<tab>title<tab>content_preview
+# Used by `rhizome eval-triage` to measure LLM classification accuracy
+
+# INFORMATIVE — authored explanatory content
+INFORMATIVE	How Rust's Borrow Checker Actually Works	The borrow checker is Rust's most distinctive feature. It enforces memory safety at compile time without garbage collection. In this post, we'll walk through the rules, explore common patterns that trip up newcomers, and look at how the compiler reasons about lifetimes.
+INFORMATIVE	Conservation efforts face steep cuts as Trump administration slashes natural world funding	The Trump administration has proposed sweeping cuts to USAID biodiversity programs, threatening conservation projects across dozens of countries. Environmental groups warn the reductions could reverse decades of progress in protecting endangered species.
+INFORMATIVE	BYD claims five-minute electric vehicle charging with new battery tech	Chinese automaker BYD unveiled a new battery technology that it says can charge an electric vehicle from 10% to 80% in just five minutes. The Blade Battery 2.0 uses a lithium iron phosphate chemistry with improved thermal management.
+INFORMATIVE	Your daily coffee may be protecting your brain, 43-year study finds	A longitudinal study tracking over 30,000 participants for 43 years found that moderate coffee consumption was associated with a 30% lower risk of developing Alzheimer's disease. The researchers attribute the effect to chlorogenic acid and other antioxidants.
+INFORMATIVE	New Firefox features: built-in free VPN, split view, tab notes	Mozilla has released Firefox 135 with several new features including a built-in VPN service, split-view tabs for side-by-side browsing, and a tab notes feature that lets users annotate individual tabs with sticky notes.
+
+# DISCUSSION — people conversing back and forth
+DISCUSSION	What games have you been playing, and what's your opinion on them?	I've been deep into Balatro lately. The poker roguelike mechanics are incredibly addictive. Anyone else hooked? > Yeah I put 200 hours in last month. The joker combinations get wild. > Try the challenge runs, they completely change the meta.
+DISCUSSION	That one study that proves developers using AI are deluded	Look, I've been using Copilot for a year and my productivity hasn't changed. Maybe I write code faster but I spend just as long debugging. > Same experience here. The autocomplete is nice but it hallucinates API calls. > You're using it wrong. You need to...
+DISCUSSION	Are you a morning person or a night owl?	Night owl here, always have been. I do my best thinking after midnight. > I used to be a night owl but having kids forced me into mornings. Now I actually prefer it. > There's research suggesting chronotype is largely genetic.
+DISCUSSION	Ceiling man is watching you get gaslit	This whole situation is ridiculous. The administration keeps saying everything is fine while basic services crumble. > Don't forget the part where they blamed the previous administration. > Same playbook every time.
+DISCUSSION	Alternative news source recommendations	Looking for reliable news sources that aren't behind paywalls. What does everyone recommend? > Reuters and AP are solid wire services. > The Guardian is free. > I like Ars Technica for tech news specifically.
+
+# DATA — structured listings, no narrative
+DATA	Techmeme	The essential tech news of the moment. Technology's news site of record. Meghan Bobrowsky / Wall Street Journal: Sources: Trump's team is exploring a plan... Kyle Chayka / New Yorker: A look at how... Sarah Perez / TechCrunch: Meta launches...
+DATA	tilde.news - stories tagged as artificial-intelligence	Stories tagged as artificial-intelligence. Most often also tagged with algorithms machine-learning extreme-capitalism. 1. How the War Department Learned to Stop Worrying and Love AI. 2. OpenAI releases new model.
+DATA	Hacker News	1. Show HN: I built a search engine (example.com) 352 points | 142 comments. 2. The state of WebAssembly in 2026 (blog.example.com) 201 points | 89 comments. 3. PostgreSQL 18 released (postgresql.org)
+DATA	Readspike - Simple news aggregator	That should be much bigger news. The Shape of Inequalities — nytimes.com — Useful Local Travel Apps to Download Before You Go Abroad usatoday.com — Scientists discover New Species of Deep-Sea Fish
+DATA	All Tech Events - Techmeme	Techmeme's full list of upcoming tech industry events. Mar 21-22 BSidesSF San Francisco. Mar 22-26 Fintech Americas Miami Beach. Mar 23-24 Gartner Digital Workplace Summit.
+
+# DROSS — site chrome, no value
+DROSS	Tildes Privacy Policy	Tildes Privacy Policy. Page last updated: August 8, 2019. Contents: Scope, Security, What information we collect, Functionality-related, Logging, Other, How we use and share your information.
+DROSS	FARK.com: Frequently Asked Questions: Legal Stuff	FARK.COM TERMS OF USE AGREEMENT. Last updated March 2024. By accessing or using FARK.COM, you agree to be bound by these Terms of Use. DISCLAIMER OF WARRANTIES. FARK.COM IS PROVIDED ON AN AS IS AND AS AVAILABLE BASIS.
+DROSS	Terms of Use - Tildes	By using Tildes, you agree to be bound by these Terms of Use. Tildes reserves the right to modify these terms at any time. If you do not agree, you should not use the service. 1. Account Registration.
+DROSS	Subscribe to Fark	Subscribe to TotalFark for just $5.99/month. Get access to all submissions, advanced filtering, and an ad-free experience. Already a subscriber? Log in here.
+DROSS	The Guardian - accessibility help	We are committed to making our website accessible to all users. If you are having difficulty using our site, please contact us. Screen reader users: we recommend using the latest version of NVDA or JAWS.

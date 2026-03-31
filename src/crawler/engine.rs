@@ -4,6 +4,7 @@ use crate::crawler::{
 };
 use crate::db::init_crawl_db;
 use anyhow::Result;
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -101,16 +102,37 @@ impl CrawlEngine {
         );
 
         let mut active_tasks = futures::stream::FuturesUnordered::new();
+        let mut warned_unhealthy: HashSet<String> = HashSet::new();
 
         loop {
             if !self.running.load(Ordering::SeqCst) {
                 break;
             }
 
+            // Collect unhealthy domains to skip this iteration
+            let mut skip_domains: HashSet<String> = HashSet::new();
+
             // Fill worker slots from frontier
             while active_tasks.len() < max_concurrent {
-                match self.frontier.get_next_url()? {
+                match self.frontier.get_next_url_excluding(&skip_domains)? {
                     Some(url_state) => {
+                        // Check if this domain is unhealthy
+                        if self.rate_limiter.is_unhealthy(&url_state.domain) {
+                            if warned_unhealthy.insert(url_state.domain.clone()) {
+                                let (errors, total) =
+                                    self.rate_limiter.domain_error_stats(&url_state.domain);
+                                warn!(
+                                    "Skipping domain {}: {}% server error rate ({}/{} requests)",
+                                    url_state.domain,
+                                    errors * 100 / total,
+                                    errors,
+                                    total
+                                );
+                            }
+                            skip_domains.insert(url_state.domain.clone());
+                            continue;
+                        }
+
                         self.frontier.mark_in_progress(url_state.id)?;
                         let url = url_state.url.clone();
                         let id = url_state.id;
@@ -185,6 +207,7 @@ impl CrawlEngine {
 
         // Fetch the page
         debug!("Fetching: {}", url);
+        self.rate_limiter.record_request(domain);
         let result = self.http_client.fetch(url).await;
 
         match result {

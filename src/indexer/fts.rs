@@ -4,6 +4,7 @@ use uuid::Uuid;
 
 pub struct FtsIndex {
     conn: Connection,
+    bm25_weights: [f64; 4], // url, title, description, content
 }
 
 #[derive(Debug, Clone)]
@@ -32,9 +33,31 @@ pub struct FtsSearchResult {
 
 impl FtsIndex {
     pub fn new(conn: Connection) -> Result<Self> {
-        let index = Self { conn };
+        Self::with_bm25_weights(conn, [1.0, 5.0, 2.0, 1.0])
+    }
+
+    pub fn with_bm25_weights(conn: Connection, bm25_weights: [f64; 4]) -> Result<Self> {
+        let index = Self {
+            conn,
+            bm25_weights,
+        };
         index.init_schema()?;
         Ok(index)
+    }
+
+    /// Open an existing FTS index read-only (no schema migrations).
+    /// Used for searching remote/imported indexes.
+    pub fn open_readonly(conn: Connection) -> Result<Self> {
+        Ok(Self {
+            conn,
+            bm25_weights: [1.0, 5.0, 2.0, 1.0],
+        })
+    }
+
+    /// Get a reference to the underlying database connection.
+    /// Used by VecStore to share the same database file.
+    pub fn conn(&self) -> &Connection {
+        &self.conn
     }
 
     fn init_schema(&self) -> Result<()> {
@@ -284,18 +307,21 @@ impl FtsIndex {
                 p.title,
                 p.description,
                 snippet(pages_fts, 3, '<mark>', '</mark>', '...', 32) as snippet,
-                bm25(pages_fts, 1.0, 2.0, 3.0, 1.0) as rank,
+                bm25(pages_fts, ?2, ?3, ?4, ?5) as rank,
                 p.quality_score,
                 p.content_simhash
             FROM pages_fts
             JOIN pages p ON pages_fts.rowid = p.rowid
             WHERE pages_fts MATCH ?1
             ORDER BY rank
-            LIMIT ?2
+            LIMIT ?6
             "#,
         )?;
 
-        let results = stmt.query_map(params![fts_query, limit as i64], |row| {
+        let w = self.bm25_weights;
+        let results = stmt.query_map(
+            params![fts_query, w[0], w[1], w[2], w[3], limit as i64],
+            |row| {
             Ok(FtsSearchResult {
                 page_id: row.get::<_, String>(0)?.parse().unwrap_or(Uuid::nil()),
                 url: row.get(1)?,
@@ -403,10 +429,6 @@ impl FtsIndex {
         Ok(())
     }
 
-    /// Expose the underlying connection for use by sibling modules (e.g. graph).
-    pub fn conn(&self) -> &Connection {
-        &self.conn
-    }
 }
 
 /// Prepare a search query for FTS5.

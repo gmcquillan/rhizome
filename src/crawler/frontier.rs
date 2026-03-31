@@ -2,6 +2,7 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use url::Url;
@@ -124,6 +125,56 @@ impl Frontier {
         )?;
 
         let result = stmt.query_row([], |row| {
+            Ok(UrlState {
+                id: row.get(0)?,
+                url: row.get(1)?,
+                url_hash: row.get(2)?,
+                domain: row.get(3)?,
+                status: row.get::<_, String>(4)?.parse().unwrap(),
+                depth: row.get(5)?,
+                priority: row.get(6)?,
+                created_at: parse_datetime(&row.get::<_, String>(7)?),
+                updated_at: parse_datetime(&row.get::<_, String>(8)?),
+                last_crawled_at: row.get::<_, Option<String>>(9)?.map(|s| parse_datetime(&s)),
+                content_hash: row.get(10)?,
+                http_status: row.get::<_, Option<i32>>(11)?.map(|v| v as u16),
+                error_message: row.get(12)?,
+                retry_count: row.get(13)?,
+            })
+        });
+
+        match result {
+            Ok(state) => Ok(Some(state)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn get_next_url_excluding(&self, skip_domains: &HashSet<String>) -> Result<Option<UrlState>> {
+        if skip_domains.is_empty() {
+            return self.get_next_url();
+        }
+
+        let conn = self.conn.lock().unwrap();
+
+        // Build placeholders for the NOT IN clause
+        let placeholders: Vec<String> = (1..=skip_domains.len()).map(|i| format!("?{}", i)).collect();
+        let sql = format!(
+            "SELECT id, url, url_hash, domain, status, depth, priority,
+                    created_at, updated_at, last_crawled_at, content_hash,
+                    http_status, error_message, retry_count
+             FROM urls
+             WHERE status = 'pending' AND domain NOT IN ({})
+             ORDER BY priority DESC, id ASC
+             LIMIT 1",
+            placeholders.join(", ")
+        );
+
+        let mut stmt = conn.prepare(&sql)?;
+        let domains: Vec<&str> = skip_domains.iter().map(|s| s.as_str()).collect();
+        let params: Vec<&dyn rusqlite::ToSql> = domains.iter().map(|d| d as &dyn rusqlite::ToSql).collect();
+
+        let result = stmt.query_row(params.as_slice(), |row| {
             Ok(UrlState {
                 id: row.get(0)?,
                 url: row.get(1)?,
@@ -282,8 +333,20 @@ impl FrontierStats {
     }
 }
 
-fn normalize_url(url: &Url) -> String {
+pub fn normalize_url(url: &Url) -> String {
     let mut normalized = url.clone();
+
+    // Normalize http → https
+    if normalized.scheme() == "http" {
+        normalized.set_scheme("https").ok();
+    }
+
+    // Strip www. prefix
+    if let Some(host) = normalized.host_str().map(|h| h.to_string()) {
+        if let Some(stripped) = host.strip_prefix("www.") {
+            normalized.set_host(Some(stripped)).ok();
+        }
+    }
 
     // Remove default ports
     if let Some(port) = normalized.port() {
@@ -358,6 +421,18 @@ mod tests {
         let url = Url::parse("https://example.com:443/path/?b=2&a=1#fragment").unwrap();
         let normalized = normalize_url(&url);
         assert_eq!(normalized, "https://example.com/path?a=1&b=2");
+
+        // http → https
+        let url = Url::parse("http://example.com/page").unwrap();
+        assert_eq!(normalize_url(&url), "https://example.com/page");
+
+        // www. stripping
+        let url = Url::parse("https://www.example.com/page").unwrap();
+        assert_eq!(normalize_url(&url), "https://example.com/page");
+
+        // Both: http + www
+        let url = Url::parse("http://www.techmeme.com/").unwrap();
+        assert_eq!(normalize_url(&url), "https://techmeme.com/");
     }
 
     #[test]

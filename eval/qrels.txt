@@ -1,0 +1,38 @@
+# TREC qrels format: query_id iteration document_url relevance
+# relevance: 0=not relevant, 1=partially relevant, 2=highly relevant
+# All URLs in canonical form: https, no www, sorted params
+
+# tech_news: latest tech news
+tech_news 0 https://techmeme.com/ 2
+tech_news 0 https://news.techmeme.com/ 2
+tech_news 0 https://readspike.com/ 1
+tech_news 0 https://techmeme.com/river 1
+tech_news 0 https://tildes.net/~tech 1
+
+# ai: AI artificial intelligence
+ai 0 https://tilde.news/t/artificial-intelligence 2
+ai 0 https://tildes.net/~tech/1t9c/i_hope_you_dont_use_generative_ai_an_essay_about_my_experience_offering_an_open_source_tool 1
+ai 0 https://tildes.net/~comp/1tac/openai_to_acquire_astral_creators_of_ruff_uv_and_ty 1
+
+# privacy: privacy security
+privacy 0 https://tilde.news/t/security 2
+privacy 0 https://tildes.net/~tech/1t8i/what_do_you_think_about_putting_your_drivers_license_in_your_digital_wallet 1
+privacy 0 https://tildes.net/~tech/1t8m/i_am_a_graphenos_user_and_am_considering_getting_a_secondary_iphone_but_i_need_more_perspectives_on 1
+privacy 0 https://tildes.net/~tech/1taf/android_to_debut_advanced_flow_for_sideloading_unverified_applications 1
+
+# fark_news: funny weird news
+fark_news 0 https://fark.com/ 2
+fark_news 0 https://fark.com/topic/weird 2
+fark_news 0 https://fark.com/topic/stupid 1
+fark_news 0 https://fark.com/topic/strange 1
+fark_news 0 https://fark.com/dawww 1
+fark_news 0 https://readspike.com/funny 1
+
+# politics: political news analysis
+politics 0 https://memeorandum.com/m 2
+politics 0 https://memeorandum.com/mini 1
+politics 0 https://memeorandum.com/lb 1
+politics 0 https://fark.com/politics 1
+politics 0 https://theguardian.com/us-news/us-politics 1
+politics 0 https://theguardian.com/world 1
+politics 0 https://tildes.net/~news 1

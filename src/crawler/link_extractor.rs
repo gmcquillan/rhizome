@@ -167,8 +167,90 @@ impl LinkExtractor {
             }
         }
 
+        // Skip junk URLs that are never worth crawling
+        if is_junk_url(resolved.as_str()) {
+            return None;
+        }
+
         Some(resolved.to_string())
     }
+}
+
+/// Check if a URL matches patterns known to be low-value for crawling.
+/// These are filtered out before entering the frontier, saving crawl budget.
+fn is_junk_url(url: &str) -> bool {
+    let path = match Url::parse(url) {
+        Ok(u) => u.path().to_lowercase(),
+        Err(_) => return false,
+    };
+
+    // Authentication and account pages
+    let never_crawl = [
+        "/login",
+        "/logout",
+        "/register",
+        "/signup",
+        "/sign-up",
+        "/sign-in",
+        "/signin",
+        "/forgot",
+        "/reset-password",
+        "/settings",
+        "/preferences",
+        "/account",
+        "/submit",
+        "/flag",
+        "/reply",
+        "/vote",
+        "/upvote",
+        "/downvote",
+        "/report",
+    ];
+
+    for pat in &never_crawl {
+        if path.starts_with(pat) || path.contains(&format!("/{}", pat.trim_start_matches('/'))) {
+            return true;
+        }
+    }
+
+    // Outbound redirect/tracking URLs (e.g. fark.com/goto/12345)
+    let redirect_patterns = ["/goto/", "/out/", "/redirect/", "/click/", "/exit/"];
+
+    for pat in &redirect_patterns {
+        if path.contains(pat) {
+            return true;
+        }
+    }
+
+    // Comment permalinks with sub-comment IDs (e.g. /comments/14012364/185595896)
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.len() >= 3
+        && segments[0] == "comments"
+        && segments[1].chars().all(|c| c.is_ascii_digit())
+        && segments[2].chars().all(|c| c.is_ascii_digit())
+    {
+        return true;
+    }
+
+    // Query-string patterns indicating non-content pages
+    if let Ok(parsed) = Url::parse(url) {
+        let query = parsed.query().unwrap_or("");
+        let junk_params = [
+            "action=edit",
+            "action=login",
+            "returnto=",
+            "redirect=",
+            "tt=voteresults",
+            "startid=",
+        ];
+        for param in &junk_params {
+            if query.contains(param) {
+                return true;
+            }
+        }
+    }
+
+    false
 }
 
 fn extract_domain(host: &str) -> String {
@@ -308,5 +390,61 @@ mod tests {
         assert_eq!(extract_domain("www.example.com"), "example.com");
         assert_eq!(extract_domain("blog.example.co.uk"), "example.co.uk");
         assert_eq!(extract_domain("example.com"), "example.com");
+    }
+
+    #[test]
+    fn test_is_junk_url() {
+        // Auth/account pages
+        assert!(is_junk_url("https://example.com/login"));
+        assert!(is_junk_url("https://example.com/settings"));
+        assert!(is_junk_url("https://example.com/register"));
+        assert!(is_junk_url("https://example.com/submit"));
+        assert!(is_junk_url("https://example.com/forgot"));
+
+        // Redirect/tracking URLs
+        assert!(is_junk_url("https://www.fark.com/goto/14012788"));
+        assert!(is_junk_url("https://example.com/out/12345"));
+        assert!(is_junk_url("https://example.com/redirect/somewhere"));
+
+        // Query-string junk
+        assert!(is_junk_url("https://wiki.example.com/page?action=edit"));
+        assert!(is_junk_url("https://example.com/page?action=login"));
+
+        // Vote result and pagination variants
+        assert!(is_junk_url("https://www.fark.com/comments/14011916/Ceiling-man?startid=185588254&tt=voteresults0"));
+        assert!(is_junk_url("https://www.fark.com/comments/14011916/Ceiling-man?startid=185588254"));
+
+        // Comment permalinks (two numeric segments after /comments/)
+        assert!(is_junk_url("https://www.fark.com/comments/14012364/185595896"));
+        assert!(is_junk_url("https://www.fark.com/comments/14011882/185589358"));
+
+        // Valid content URLs should pass
+        assert!(!is_junk_url("https://example.com/article/great-post"));
+        assert!(!is_junk_url("https://example.com/"));
+        assert!(!is_junk_url("https://example.com/topic/science"));
+        assert!(!is_junk_url("https://example.com/comments/12345"));
+        assert!(!is_junk_url("https://www.fark.com/comments/14011916/Some-headline-text"));
+        assert!(!is_junk_url("https://news.ycombinator.com/item?id=12345"));
+    }
+
+    #[test]
+    fn test_junk_urls_filtered_from_links() {
+        let html = concat!(
+            "<html><body>",
+            r#"<a href="/article/good">Good</a>"#,
+            r#"<a href="/goto/12345">Redirect</a>"#,
+            r#"<a href="/login">Login</a>"#,
+            r#"<a href="/topic/tech">Tech</a>"#,
+            "</body></html>"
+        );
+
+        let extractor =
+            LinkExtractor::new(DomainScope::SameHost, &["https://example.com/".to_string()]);
+        let links = extractor.extract_links(html, "https://example.com/");
+
+        assert!(links.iter().any(|l| l.contains("/article/good")));
+        assert!(links.iter().any(|l| l.contains("/topic/tech")));
+        assert!(!links.iter().any(|l| l.contains("/goto/")));
+        assert!(!links.iter().any(|l| l.contains("/login")));
     }
 }

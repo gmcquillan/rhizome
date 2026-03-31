@@ -81,16 +81,66 @@ $RHIZOME seed add science \
 
 $RHIZOME seed config science --depth 2 --scope same-domain
 
+# --- academic ---
+echo "Creating profile: academic"
+$RHIZOME seed add academic \
+  https://arxiv.org/list/cs/recent \
+  https://arxiv.org/list/stat/recent \
+  https://arxiv.org/list/q-bio/recent \
+  https://www.semanticscholar.org \
+  https://scholar.google.com
+
+$RHIZOME seed config academic --depth 2 --scope same-domain --rate-limit 4
+
 # --- news ---
 echo "Creating profile: news"
 $RHIZOME seed add news \
   https://news.ycombinator.com \
-  https://lobste.rs \
   https://tildes.net \
   https://www.reuters.com \
-  https://www.theguardian.com/environment
+  https://www.theguardian.com/environment \
+  https://www.metafilter.com \
+  https://tilde.news \
+  https://readspike.com \
+  https://fark.com \
+  https://slashdot.org \
+  https://www.techmeme.com \
+  https://memeorandum.com
 
 $RHIZOME seed config news --depth 1 --scope same-domain
+
+# --- dev-community ---
+echo "Creating profile: dev-community"
+$RHIZOME seed add dev-community \
+  https://dev.to \
+  https://dev.to/t/rust \
+  https://dev.to/t/go \
+  https://dev.to/t/postgres \
+  https://dev.to/t/linux \
+  https://dev.to/t/webdev
+
+$RHIZOME seed config dev-community --depth 2 --scope same-domain
+
+# --- fediverse ---
+echo "Creating profile: fediverse"
+$RHIZOME seed add fediverse \
+  https://lemmy.ml \
+  https://lemmy.world \
+  https://programming.dev \
+  https://beehaw.org \
+  https://sopuli.xyz
+
+$RHIZOME seed config fediverse --depth 1 --scope same-domain --rate-limit 4
+
+# --- indie-web ---
+echo "Creating profile: indie-web"
+$RHIZOME seed add indie-web \
+  https://ooh.directory \
+  https://indieseek.xyz \
+  https://wiby.me \
+  https://search.marginalia.nu
+
+$RHIZOME seed config indie-web --depth 2 --scope same-domain
 
 echo ""
 echo "=== Done ==="

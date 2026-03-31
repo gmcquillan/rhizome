@@ -14,6 +14,8 @@ type DomainLimiter = GovRateLimiter<
 struct DomainState {
     backoff_until: Option<DateTime<Utc>>,
     consecutive_errors: u32,
+    total_requests: u32,
+    server_errors: u32,
 }
 
 pub struct RateLimiter {
@@ -70,15 +72,27 @@ impl RateLimiter {
         limiter.until_ready().await;
     }
 
+    pub fn record_request(&self, domain: &str) {
+        let mut states = self.domain_states.write().unwrap();
+        let state = states.entry(domain.to_string()).or_insert(DomainState {
+            backoff_until: None,
+            consecutive_errors: 0,
+            total_requests: 0,
+            server_errors: 0,
+        });
+        state.total_requests += 1;
+    }
+
     pub fn record_success(&self, domain: &str) {
         let mut states = self.domain_states.write().unwrap();
-        states.insert(
-            domain.to_string(),
-            DomainState {
-                backoff_until: None,
-                consecutive_errors: 0,
-            },
-        );
+        let state = states.entry(domain.to_string()).or_insert(DomainState {
+            backoff_until: None,
+            consecutive_errors: 0,
+            total_requests: 0,
+            server_errors: 0,
+        });
+        state.backoff_until = None;
+        state.consecutive_errors = 0;
     }
 
     pub fn record_error(&self, domain: &str, is_rate_limit: bool, retry_after: Option<u64>) {
@@ -86,9 +100,16 @@ impl RateLimiter {
         let current = states.get(domain).cloned().unwrap_or(DomainState {
             backoff_until: None,
             consecutive_errors: 0,
+            total_requests: 0,
+            server_errors: 0,
         });
 
         let consecutive_errors = current.consecutive_errors + 1;
+        let server_errors = if !is_rate_limit {
+            current.server_errors + 1
+        } else {
+            current.server_errors
+        };
 
         // Calculate backoff duration
         let backoff_seconds = if let Some(retry_after) = retry_after {
@@ -108,8 +129,30 @@ impl RateLimiter {
             DomainState {
                 backoff_until: Some(backoff_until),
                 consecutive_errors,
+                total_requests: current.total_requests,
+                server_errors,
             },
         );
+    }
+
+    /// Returns true if a domain has a high server error rate (>50% of 5+ requests).
+    pub fn is_unhealthy(&self, domain: &str) -> bool {
+        let states = self.domain_states.read().unwrap();
+        if let Some(state) = states.get(domain) {
+            state.total_requests >= 5
+                && (state.server_errors as f64 / state.total_requests as f64) > 0.5
+        } else {
+            false
+        }
+    }
+
+    /// Returns (server_errors, total_requests) for a domain.
+    pub fn domain_error_stats(&self, domain: &str) -> (u32, u32) {
+        let states = self.domain_states.read().unwrap();
+        states
+            .get(domain)
+            .map(|s| (s.server_errors, s.total_requests))
+            .unwrap_or((0, 0))
     }
 
     pub fn is_in_backoff(&self, domain: &str) -> bool {
@@ -201,5 +244,65 @@ mod tests {
 
         let delays = limiter.domain_delays.read().unwrap();
         assert_eq!(delays.get("slow.com"), Some(&0.5));
+    }
+
+    #[test]
+    fn test_unhealthy_needs_minimum_requests() {
+        let limiter = RateLimiter::new(1.0);
+
+        // 3 requests, all errors — not enough samples
+        for _ in 0..3 {
+            limiter.record_request("flaky.com");
+            limiter.record_error("flaky.com", false, None);
+        }
+        assert!(!limiter.is_unhealthy("flaky.com"));
+    }
+
+    #[test]
+    fn test_unhealthy_high_error_rate() {
+        let limiter = RateLimiter::new(1.0);
+
+        // 6 requests: 4 errors, 2 successes = 67% error rate
+        for _ in 0..4 {
+            limiter.record_request("sick.com");
+            limiter.record_error("sick.com", false, None);
+        }
+        for _ in 0..2 {
+            limiter.record_request("sick.com");
+            limiter.record_success("sick.com");
+        }
+        assert!(limiter.is_unhealthy("sick.com"));
+
+        let (errors, total) = limiter.domain_error_stats("sick.com");
+        assert_eq!(errors, 4);
+        assert_eq!(total, 6);
+    }
+
+    #[test]
+    fn test_healthy_with_low_error_rate() {
+        let limiter = RateLimiter::new(1.0);
+
+        // 10 requests: 2 errors, 8 successes = 20% error rate
+        for _ in 0..2 {
+            limiter.record_request("mostly-ok.com");
+            limiter.record_error("mostly-ok.com", false, None);
+        }
+        for _ in 0..8 {
+            limiter.record_request("mostly-ok.com");
+            limiter.record_success("mostly-ok.com");
+        }
+        assert!(!limiter.is_unhealthy("mostly-ok.com"));
+    }
+
+    #[test]
+    fn test_rate_limits_dont_count_as_server_errors() {
+        let limiter = RateLimiter::new(1.0);
+
+        // 6 rate-limit errors should not make domain unhealthy
+        for _ in 0..6 {
+            limiter.record_request("throttled.com");
+            limiter.record_error("throttled.com", true, None);
+        }
+        assert!(!limiter.is_unhealthy("throttled.com"));
     }
 }

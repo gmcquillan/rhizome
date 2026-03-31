@@ -229,44 +229,124 @@ impl TextExtractor {
         combined as f32
     }
 
-    /// Compute a URL-based quality multiplier (0.0-1.0).
-    /// Pages with URL patterns indicating listings, profiles, settings, or pagination
-    /// get penalized. Clean article-like URLs get 1.0 (no penalty).
+    /// Compute a URL-based quality multiplier.
+    /// Values < 1.0 penalize low-value pages (chrome, settings, pagination).
+    /// Values > 1.0 boost high-value pages (root/hub URLs).
     pub fn url_quality_penalty(url: &str) -> f32 {
-        // Near-zero value pages: settings, login, submit forms
-        let junk_patterns = ["/settings", "/login", "/register", "/submit", "/forgot"];
-        for pat in &junk_patterns {
-            if url.contains(pat) {
-                return 0.2;
-            }
+        let parsed = match url::Url::parse(url) {
+            Ok(u) => u,
+            Err(_) => return 1.0,
+        };
+
+        let path = parsed.path().to_lowercase();
+        let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+
+        // Helper: check if any path segment matches a set of keywords
+        let has_segment = |keywords: &[&str]| -> bool {
+            segments.iter().any(|s| keywords.contains(s))
+        };
+
+        // Near-zero value pages (should_index_url catches most, but penalize
+        // any that slip through via partial matches)
+        if has_segment(&["settings", "login", "register", "submit", "forgot"]) {
+            return 0.2;
         }
 
-        // User profile pages (very low content value for search)
-        if url.contains("/user?") || (url.contains("/user/") && !url.contains("/user/blog")) {
+        // Site chrome: legal, policy, terms
+        let chrome_keywords = ["policy", "policies", "privacy-policy", "terms", "legal", "farq"];
+        if has_segment(&chrome_keywords) {
+            return 0.3;
+        }
+
+        // Newsletter/subscribe pages
+        if has_segment(&["newsletter", "email-newsletter", "subscribe"]) {
+            return 0.3;
+        }
+
+        // FAQ/help/about pages
+        if has_segment(&["faq", "help", "about"]) {
             return 0.4;
         }
 
-        // Pagination variants
-        if url.contains("?p=") || url.contains("&p=") || url.contains("?page=") || url.contains("?after=") {
+        // User profile pages (very low content value for search)
+        if has_segment(&["user", "users", "profile"]) {
+            // Allow /user/blog or similar content sub-paths
+            if !has_segment(&["blog", "posts", "articles"]) {
+                return 0.4;
+            }
+        }
+
+        // Author listing pages
+        if has_segment(&["author", "authors"]) {
             return 0.5;
         }
 
-        // Sort/order variants (near-duplicate listing views)
-        if url.contains("?order=") || url.contains("&order=") {
+        // Tag/category/label/archive listing pages (path-based)
+        let listing_keywords = [
+            "tag", "tags", "category", "categories", "label", "labels",
+            "archive", "archives",
+        ];
+        if has_segment(&listing_keywords) {
             return 0.5;
         }
 
-        // Tag/filter listing pages
-        if url.contains("?tag=") || url.contains("&tag=") {
-            return 0.6;
+        // Blog-about-the-site (soft penalty — some blogs are real content)
+        if has_segment(&["blog"]) {
+            return 0.5;
         }
 
-        // HN item pages (comment threads — moderate value)
-        if url.contains("/item?id=") {
-            return 0.7;
+        // Query-param-based penalties (parsed, case-insensitive)
+        if let Some(query) = parsed.query() {
+            let query_lower = query.to_lowercase();
+
+            // Pagination parameters
+            let pagination_params = ["p=", "page=", "after=", "offset=", "from="];
+            if pagination_params.iter().any(|p| {
+                query_lower.split('&').any(|pair| pair.starts_with(p))
+            }) {
+                return 0.5;
+            }
+
+            // Sort/order variants (near-duplicate listing views)
+            if query_lower.split('&').any(|pair| {
+                pair.starts_with("order=") || pair.starts_with("sort=")
+                    || pair.starts_with("orderby=") || pair.starts_with("sortby=")
+            }) {
+                return 0.5;
+            }
+
+            // Tag/filter query params
+            if query_lower.split('&').any(|pair| {
+                pair.starts_with("tag=") || pair.starts_with("filter=")
+                    || pair.starts_with("label=") || pair.starts_with("category=")
+            }) {
+                return 0.6;
+            }
+
+            // Comment thread pages (moderate value)
+            if query_lower.split('&').any(|pair| pair.starts_with("id=")) && has_segment(&["item"]) {
+                return 0.7;
+            }
         }
 
-        // No penalty for clean URLs
+        // Path-based pagination: /page/N
+        if segments.len() >= 2 {
+            if let Some(pos) = segments.iter().position(|&s| s == "page") {
+                if segments.get(pos + 1).is_some_and(|s| s.chars().all(|c| c.is_ascii_digit())) {
+                    return 0.5;
+                }
+            }
+        }
+
+        // Depth/path-based boost: root and hub pages rank higher
+        if path == "/" || path.is_empty() {
+            return 1.2;
+        }
+        if segments.len() == 1 {
+            return 1.1; // Hub page boost
+        }
+
+        // Default: no penalty, no boost
         1.0
     }
 
@@ -602,23 +682,81 @@ mod tests {
     fn test_url_penalty_user_profile() {
         let penalty = TextExtractor::url_quality_penalty("https://news.ycombinator.com/user?id=foo");
         assert!(penalty <= 0.5, "User profile should be heavily penalized, got {}", penalty);
+        // /profile/ path variant
+        let penalty = TextExtractor::url_quality_penalty("https://example.com/profile/someone");
+        assert!(penalty <= 0.5, "Profile page should be penalized, got {}", penalty);
     }
 
     #[test]
     fn test_url_penalty_pagination() {
         let penalty = TextExtractor::url_quality_penalty("https://example.com/page?p=2");
-        assert!(penalty < 1.0, "Pagination should be penalized, got {}", penalty);
+        assert!(penalty < 1.0, "Query pagination should be penalized, got {}", penalty);
+        // Path-based pagination: /page/2
+        let penalty = TextExtractor::url_quality_penalty("https://example.com/blog/page/3");
+        assert!(penalty < 1.0, "Path pagination should be penalized, got {}", penalty);
+    }
+
+    #[test]
+    fn test_url_penalty_tag_category_paths() {
+        let penalty = TextExtractor::url_quality_penalty("https://example.com/tag/rust");
+        assert!(penalty <= 0.5, "Tag path should be penalized, got {}", penalty);
+        let penalty = TextExtractor::url_quality_penalty("https://example.com/category/tech");
+        assert!(penalty <= 0.5, "Category path should be penalized, got {}", penalty);
+        let penalty = TextExtractor::url_quality_penalty("https://example.com/archives/2024");
+        assert!(penalty <= 0.5, "Archive path should be penalized, got {}", penalty);
+    }
+
+    #[test]
+    fn test_url_penalty_case_insensitive() {
+        let penalty = TextExtractor::url_quality_penalty("https://example.com/Settings/Profile");
+        assert!(penalty <= 0.3, "Case should not matter, got {}", penalty);
+        let penalty = TextExtractor::url_quality_penalty("https://example.com/TAG/Rust");
+        assert!(penalty <= 0.5, "Case should not matter for tags, got {}", penalty);
+    }
+
+    #[test]
+    fn test_url_penalty_author_page() {
+        let penalty = TextExtractor::url_quality_penalty("https://example.com/author/jane");
+        assert!(penalty <= 0.5, "Author page should be penalized, got {}", penalty);
     }
 
     #[test]
     fn test_url_penalty_article() {
-        let penalty = TextExtractor::url_quality_penalty("https://example.com/blog/my-article");
+        let penalty = TextExtractor::url_quality_penalty("https://example.com/2024/my-article");
         assert!((penalty - 1.0).abs() < f32::EPSILON, "Clean article URL should not be penalized, got {}", penalty);
+    }
+
+    #[test]
+    fn test_url_penalty_blog_post() {
+        let penalty = TextExtractor::url_quality_penalty("https://example.com/blog/my-article");
+        assert!(penalty < 1.0, "Blog URL should be softly penalized, got {}", penalty);
     }
 
     #[test]
     fn test_url_penalty_settings() {
         let penalty = TextExtractor::url_quality_penalty("https://tildes.net/settings/filters");
         assert!(penalty <= 0.3, "Settings page should be heavily penalized, got {}", penalty);
+    }
+
+    #[test]
+    fn test_url_penalty_chrome_pages() {
+        assert!(TextExtractor::url_quality_penalty("https://example.com/policies/privacy-policy") <= 0.3);
+        assert!(TextExtractor::url_quality_penalty("https://example.com/terms") <= 0.3);
+        assert!(TextExtractor::url_quality_penalty("https://fark.com/farq/legal") <= 0.3);
+        assert!(TextExtractor::url_quality_penalty("https://example.com/newsletter") <= 0.3);
+        assert!(TextExtractor::url_quality_penalty("https://example.com/faq") <= 0.4);
+        assert!(TextExtractor::url_quality_penalty("https://example.com/about") <= 0.4);
+    }
+
+    #[test]
+    fn test_url_boost_root() {
+        let score = TextExtractor::url_quality_penalty("https://techmeme.com/");
+        assert!(score > 1.0, "Root URL should be boosted, got {}", score);
+    }
+
+    #[test]
+    fn test_url_boost_hub() {
+        let score = TextExtractor::url_quality_penalty("https://fark.com/politics");
+        assert!(score > 1.0, "Single-segment hub URL should be boosted, got {}", score);
     }
 }
