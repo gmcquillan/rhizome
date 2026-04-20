@@ -296,9 +296,50 @@ impl FtsIndex {
     }
 
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<FtsSearchResult>> {
-        // Prepare query for FTS5 (escape special characters)
-        let fts_query = prepare_fts_query(query);
+        self.search_with_fallback(query, limit, 0)
+    }
 
+    /// Search with OR-fallback: if the AND query returns fewer than `or_threshold`
+    /// results and the query has multiple terms, re-query with OR and append new hits.
+    /// Pass `or_threshold = 0` to disable the fallback.
+    ///
+    /// OR-only results are capped to fill up to `or_threshold` total results,
+    /// keeping the keyword pool small so they don't overwhelm vector results in RRF.
+    pub fn search_with_fallback(
+        &self,
+        query: &str,
+        limit: usize,
+        or_threshold: usize,
+    ) -> Result<Vec<FtsSearchResult>> {
+        let fts_query = prepare_fts_query(query);
+        let mut results = self.search_fts(&fts_query, limit)?;
+
+        // If AND returned fewer than the threshold and we have multiple terms,
+        // try OR to surface partial-match documents.
+        if or_threshold > 0 && results.len() < or_threshold {
+            let or_query = prepare_fts_query_or(query);
+            if or_query != fts_query {
+                let or_results = self.search_fts(&or_query, limit)?;
+                let seen: std::collections::HashSet<String> =
+                    results.iter().map(|r| r.url.clone()).collect();
+                let budget = or_threshold.saturating_sub(results.len());
+                let mut added = 0;
+                for r in or_results {
+                    if added >= budget {
+                        break;
+                    }
+                    if !seen.contains(&r.url) {
+                        results.push(r);
+                        added += 1;
+                    }
+                }
+            }
+        }
+
+        Ok(results)
+    }
+
+    fn search_fts(&self, fts_query: &str, limit: usize) -> Result<Vec<FtsSearchResult>> {
         let mut stmt = self.conn.prepare(
             r#"
             SELECT
@@ -476,6 +517,44 @@ fn prepare_fts_query(query: &str) -> String {
     }
 
     parts.join(" ")
+}
+
+/// Like `prepare_fts_query` but joins terms with OR instead of implicit AND.
+/// Quoted phrases are still preserved as-is. Returns the same string as
+/// `prepare_fts_query` when there is only one term (OR is meaningless).
+fn prepare_fts_query_or(query: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut chars = query.chars().peekable();
+
+    while let Some(&ch) = chars.peek() {
+        if ch == '"' {
+            chars.next();
+            let phrase: String = chars.by_ref().take_while(|&c| c != '"').collect();
+            let trimmed = phrase.trim();
+            if !trimmed.is_empty() {
+                parts.push(format!("\"{}\"", trimmed));
+            }
+        } else if ch.is_whitespace() {
+            chars.next();
+        } else {
+            let term: String = chars
+                .by_ref()
+                .take_while(|c| !c.is_whitespace() && *c != '"')
+                .collect();
+            let clean: String = term
+                .chars()
+                .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_' || *c == '.')
+                .collect();
+            for part in clean.split(['.', '-', '_']) {
+                let part = part.trim();
+                if !part.is_empty() {
+                    parts.push(format!("\"{}\"", part));
+                }
+            }
+        }
+    }
+
+    parts.join(" OR ")
 }
 
 #[derive(Debug, Clone)]
@@ -745,6 +824,66 @@ mod tests {
     fn test_prepare_fts_query_mixed_phrase_and_terms() {
         let result = prepare_fts_query("\"database proxy\" postgres");
         assert_eq!(result, "\"database proxy\" \"postgres\"");
+    }
+
+    #[test]
+    fn test_prepare_fts_query_or() {
+        let result = prepare_fts_query_or("AI artificial intelligence");
+        assert_eq!(result, "\"AI\" OR \"artificial\" OR \"intelligence\"");
+    }
+
+    #[test]
+    fn test_prepare_fts_query_or_single_term() {
+        // Single term: OR version is the same as AND version
+        let and_result = prepare_fts_query("rust");
+        let or_result = prepare_fts_query_or("rust");
+        assert_eq!(and_result, or_result);
+    }
+
+    #[test]
+    fn test_search_with_or_fallback() {
+        let index = create_test_index();
+
+        // Doc 1: matches both "rust" and "programming"
+        let doc1 = FtsDocument {
+            page_id: Uuid::new_v4(),
+            url: "https://example.com/both".to_string(),
+            title: "Rust Programming".to_string(),
+            description: String::new(),
+            content: "A guide to Rust programming language.".to_string(),
+            quality_score: 0.5,
+            heading_count: 0,
+            content_simhash: 0,
+        };
+
+        // Doc 2: matches only "rust"
+        let doc2 = FtsDocument {
+            page_id: Uuid::new_v4(),
+            url: "https://example.com/rust-only".to_string(),
+            title: "Rust Tooling".to_string(),
+            description: String::new(),
+            content: "Cargo and other Rust tools.".to_string(),
+            quality_score: 0.5,
+            heading_count: 0,
+            content_simhash: 0,
+        };
+
+        index.index_document(&doc1, "hash1").unwrap();
+        index.index_document(&doc2, "hash2").unwrap();
+
+        // AND search: only doc1 matches both terms
+        let and_results = index.search("rust programming", 10).unwrap();
+        assert_eq!(and_results.len(), 1);
+        assert_eq!(and_results[0].url, "https://example.com/both");
+
+        // With OR fallback (threshold=5, we only have 1 AND result):
+        let fallback_results = index
+            .search_with_fallback("rust programming", 10, 5)
+            .unwrap();
+        assert_eq!(fallback_results.len(), 2);
+        // AND result should come first
+        assert_eq!(fallback_results[0].url, "https://example.com/both");
+        assert_eq!(fallback_results[1].url, "https://example.com/rust-only");
     }
 
     #[test]

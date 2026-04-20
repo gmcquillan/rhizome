@@ -2,7 +2,7 @@ use crate::indexer::fts::{FtsIndex, FtsSearchResult};
 use crate::indexer::ollama::OllamaClient;
 use crate::indexer::vec_store::{SearchResult as VectorSearchResult, VecStore};
 use anyhow::Result;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tracing::debug;
 
 const RRF_K: f64 = 60.0; // Standard RRF constant
@@ -45,6 +45,7 @@ pub struct HybridSearcher<'a> {
     vec_store: &'a VecStore<'a>,
     fts: &'a FtsIndex,
     graph_config: Option<crate::config::GraphConfig>,
+    fts_or_fallback_threshold: usize,
 }
 
 impl<'a> HybridSearcher<'a> {
@@ -54,11 +55,17 @@ impl<'a> HybridSearcher<'a> {
             vec_store,
             fts,
             graph_config: None,
+            fts_or_fallback_threshold: 0,
         }
     }
 
     pub fn with_graph_config(mut self, config: crate::config::GraphConfig) -> Self {
         self.graph_config = Some(config);
+        self
+    }
+
+    pub fn with_fts_or_fallback_threshold(mut self, threshold: usize) -> Self {
+        self.fts_or_fallback_threshold = threshold;
         self
     }
 
@@ -153,7 +160,8 @@ impl<'a> HybridSearcher<'a> {
     }
 
     fn keyword_search_raw(&self, query: &str, limit: usize) -> Result<Vec<FtsSearchResult>> {
-        self.fts.search(query, limit)
+        self.fts
+            .search_with_fallback(query, limit, self.fts_or_fallback_threshold)
     }
 
     fn reciprocal_rank_fusion(
@@ -427,14 +435,33 @@ struct RrfEntry {
     content_simhash: u64,
 }
 
+/// English stopwords — short common words that carry no topical signal.
+/// Meaningful short terms like "AI", "ML", "Go", "UI", "DB" are intentionally absent.
+fn stopwords() -> HashSet<&'static str> {
+    [
+        "a", "an", "am", "as", "at", "be", "by", "do", "go", "he", "if", "in", "is", "it",
+        "me", "my", "no", "of", "on", "or", "so", "to", "up", "us", "we",
+        "the", "and", "for", "are", "but", "not", "you", "all", "can", "has", "her", "his",
+        "its", "our", "was", "who", "did", "had", "how", "may", "nor", "own", "too",
+    ]
+    .into_iter()
+    .collect()
+}
+
+/// Extract meaningful query terms, filtering stopwords instead of by length.
+fn extract_query_terms(query: &str) -> Vec<String> {
+    let stops = stopwords();
+    query
+        .split_whitespace()
+        .map(|t| t.to_lowercase())
+        .filter(|t| !t.is_empty() && !stops.contains(t.as_str()))
+        .collect()
+}
+
 /// Compute what fraction of query terms appear in the title + description.
 /// Returns 0.0-1.0.
 fn compute_query_overlap(query: &str, title: &str, description: &str) -> f64 {
-    let query_terms: Vec<String> = query
-        .split_whitespace()
-        .map(|t| t.to_lowercase())
-        .filter(|t| t.len() > 2)
-        .collect();
+    let query_terms = extract_query_terms(query);
 
     if query_terms.is_empty() {
         return 0.0;
@@ -454,11 +481,7 @@ fn compute_query_overlap(query: &str, title: &str, description: &str) -> f64 {
 /// If any query terms appear in the title, boost the result.
 /// Returns 1.0 (no boost) to 1.4 (strong title match).
 fn compute_title_boost(query: &str, title: &str) -> f64 {
-    let query_terms: Vec<String> = query
-        .split_whitespace()
-        .map(|t| t.to_lowercase())
-        .filter(|t| t.len() > 2)
-        .collect();
+    let query_terms = extract_query_terms(query);
 
     if query_terms.is_empty() {
         return 1.0;

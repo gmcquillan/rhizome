@@ -572,7 +572,8 @@ impl IndexEngine {
     ) -> Result<Vec<HybridSearchResult>> {
         let vec_store = self.vec_store()?;
         let searcher = HybridSearcher::new(&self.ollama, &vec_store, &self.fts)
-            .with_graph_config(self.config.graph.clone());
+            .with_graph_config(self.config.graph.clone())
+            .with_fts_or_fallback_threshold(self.config.fts_or_fallback_threshold);
         let results = searcher.search(query, limit, mode).await?;
 
         // Post-search reinforcement (non-blocking, best-effort)

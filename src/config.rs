@@ -51,6 +51,10 @@ pub struct IndexConfig {
     pub bm25_weight_description: f64,
     #[serde(default = "default_bm25_weight_content")]
     pub bm25_weight_content: f64,
+    /// When an AND-joined FTS query returns fewer than this many results,
+    /// re-query with OR logic and append the extra hits.
+    #[serde(default = "default_fts_or_fallback_threshold")]
+    pub fts_or_fallback_threshold: usize,
     #[serde(default)]
     pub graph: GraphConfig,
 }
@@ -164,6 +168,10 @@ fn default_bm25_weight_content() -> f64 {
     1.0
 }
 
+fn default_fts_or_fallback_threshold() -> usize {
+    7
+}
+
 fn default_transport() -> String {
     "stdio".to_string()
 }
@@ -211,6 +219,7 @@ impl Default for IndexConfig {
             bm25_weight_title: default_bm25_weight_title(),
             bm25_weight_description: default_bm25_weight_description(),
             bm25_weight_content: default_bm25_weight_content(),
+            fts_or_fallback_threshold: default_fts_or_fallback_threshold(),
             graph: GraphConfig::default(),
         }
     }
