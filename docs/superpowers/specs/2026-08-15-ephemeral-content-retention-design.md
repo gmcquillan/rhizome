@@ -51,11 +51,35 @@ extends that stage rather than introducing a new subsystem.
 
 Three tiers, distinguished by who owns the deletion.
 
-**Tier 0 — Spool (`raw/`), lifetime minutes to hours.** Raw HTML stays where
-it is, written by the crawler and read by the indexer, but the indexer
-deletes each file once that page indexes successfully. `raw/` becomes
-O(unindexed backlog) rather than O(corpus). Crawl speed is untouched: the
-crawler still never waits on the indexer.
+**Tier 0 — Spool (`raw/`), lifetime bounded by the indexing backlog.** Raw
+HTML stays where it is, written by the crawler and read by the indexer, but
+the indexer deletes each file once that page indexes successfully. `raw/`
+becomes O(unindexed backlog) rather than O(corpus). Crawl speed is untouched:
+the crawler still never waits on the indexer.
+
+The spool bound is not a constant. It is a function of indexer throughput
+divided by crawler throughput, and that ratio is hardware-dependent (see
+Hardware). Two regimes, both real:
+
+- **CPU-bound host** (measured: AMD Ryzen AI 9 HX 370, 24 threads, no
+  discrete GPU). Indexing costs ~2.2 s/page — ~1.53 s distill
+  (`qwen2:1.5b`, 3.2 KB in / 51 tok out, 61 tok/s generation) plus ~0.68 s
+  embed (`nomic-embed-text`, 2.3 chunks/page at 0.297 s each) — or ~0.45
+  pages/s against a crawler default of 1.5 pages/s. The indexer is ~3.5×
+  slower than the spider, so the backlog approximates the entire crawl:
+  100k pages is ~18 h of crawling against ~64 h of indexing, the spool peaks
+  near ~600 MB, and it drains over days rather than hours. That is still far
+  better than today's 2.1 GB held *permanently* — the spool is a transient
+  whose bytes leave — but it is the honest number.
+- **GPU host** (the intended indexing machine: NVIDIA RTX 5070 Ti).
+  `qwen2:1.5b` is 934 MB and fits VRAM many times over, so generation runs
+  several times faster than the measured 61 tok/s. Per-page indexing
+  plausibly drops to a few tenths of a second, the indexer outruns the
+  1.5 pages/s crawler, and the spool genuinely stays at minutes.
+
+The mitigations below (triage gating, a smaller distill model, concurrent
+Ollama requests) each close most of the CPU-host gap on their own; they are
+part of the design rather than a later fix.
 
 **Tier 1 — Excerpt cache, lifetime TTL (default 30 days).** One
 zstd-compressed 300-character excerpt per chunk, sized for display rather
@@ -116,10 +140,36 @@ tables and are removed; `get_stats` (`fts.rs:455`) loses its
 is unaffected — the index itself is unchanged.
 
 **`indexer/distill.rs` (new).** `(title, headings, text) → Abstract`,
-Ollama-backed via the existing `triage_model` config. The no-Ollama fallback
-is deliberately not extractive: it composes the page's own `<meta
-description>` — the summary the site published for this purpose — with its
-heading outline. The degraded path never falls back to a scraped excerpt.
+Ollama-backed via a dedicated `distill_model` config key (defaulting to the
+existing `triage_model`). The no-Ollama fallback is deliberately not
+extractive: it composes the page's own `<meta description>` — the summary the
+site published for this purpose — with its heading outline. The degraded path
+never falls back to a scraped excerpt.
+
+Three throughput controls are part of the component, not later tuning:
+
+- **Triage gating.** LLM distillation runs only for pages Stage B classifies
+  as `ContentClass::Informative` (`ollama.rs:313`). `Discussion`, `Data`, and
+  `Dross` pages take the free meta-description-plus-headings composition — the
+  same path as the no-Ollama fallback, but recorded as
+  `abstract_source='triage_gated'` rather than `'fallback'` so it is not
+  mistaken for a degraded page needing repair. This is also the *right*
+  behavior on the merits: a forum thread or a table of numbers has no thesis
+  for a 600-character abstract to state. `Informative` is a minority of a
+  typical crawl, so this removes most distill calls outright.
+- **Model choice.** `distill_model` is configurable and `qwen2:0.5b` is a
+  supported setting (already pulled locally). Roughly a third the parameters
+  of `qwen2:1.5b` for a summarization task that is far easier than the
+  reasoning the model is otherwise capable of.
+- **Concurrency.** The indexer issues Ollama requests concurrently across
+  pages up to `distill_concurrency` (default 4) rather than one blocking call
+  per page. Ollama serves parallel requests, and the calls are I/O waits from
+  the indexer's perspective; this does not touch the write transaction, which
+  stays short and serialized.
+
+Any one of the three closes most of the CPU-host gap; together they should
+remove it. All three are also harmless on a GPU host, where the cost was
+never binding.
 
 **`indexer/excerpt.rs` (new).** `put` / `get` / `sweep`. zstd with the shared
 dictionary, `expires_at` per row. Adds one dependency (`zstd`).
@@ -177,8 +227,16 @@ block the crawler's frontier updates and risk `SQLITE_BUSY`. Distill first,
 then open a short transaction. The cost lands on the indexer, which is
 already decoupled from the spider, so spidering stays fast.
 
+Distillation is also gated on triage: only `Informative` pages reach the
+model, the rest composing their abstract from meta description and headings
+(`abstract_source='triage_gated'`). Since Stage B has already run by that
+point in the pipeline, the gate costs nothing to evaluate.
+
 If Ollama is unavailable the fallback abstract is written and the row marked
-`abstract_source='fallback'`.
+`abstract_source='fallback'`. The two non-LLM sources are distinguished
+deliberately: `'fallback'` means *degraded, retry later* and makes the page
+eligible for repair on the next index run; `'triage_gated'` means *this is the
+intended abstract for this page* and is terminal.
 
 **Re-crawl, unchanged page.** Identical `content_hash` → skip indexing
 entirely and delete the spool file immediately. No extraction, no embedding,
@@ -288,6 +346,42 @@ vectors, meaning disk is occupied by search structures rather than hoarded
 pages. Binary quantization with an int8 rerank pass is the next lever if
 another ~1.5 KB/page is wanted later, once int8 has been measured.
 
+### Hardware
+
+Distillation is the only part of this design whose cost is hardware-dependent.
+Everything else — spool reaping, chunking, int8 quantization, the excerpt
+cache, contentless FTS — costs roughly the same everywhere and pays for itself
+in bytes. So the throughput question is narrow: how fast does the local model
+generate?
+
+Measured on the laptop (Ryzen AI 9 HX 370, 24 threads, Radeon 890M integrated
+only — no NVIDIA, no ROCm, so Ollama is CPU-bound): 61 tok/s generation,
+~1,100 tok/s prompt eval, 1.53 s for a 3.2 KB page. That is the pessimistic
+bound and it is what produced the CPU-host regime above.
+
+The intended indexing host is the workstation with an NVIDIA RTX 5070 Ti.
+`qwen2:1.5b` is 934 MB against 16 GB of VRAM, so it resides entirely on the
+card with room for a larger distill model later if wanted. Generation should
+run several times faster than 61 tok/s, which puts distillation at or below
+embedding cost and removes the throughput objection outright. Treating
+distillation as a fixed tax is therefore wrong; it is a tax on machines
+without a GPU.
+
+This maps onto the cooperative vision rather than fighting it. The coop model
+is friends sharing derived indexes over explicit peer lists, and derived-only
+exports — the thing this design produces — are exactly what gets shared. If
+one peer owns the GPU, that peer absorbs the distillation-heavy crawling and
+everyone gets the abstracts. Concentrating expensive compute on whoever owns
+the hardware is a feature of a cooperative, not a workaround for a slow
+laptop; it is the same argument that makes sharing indexes worthwhile in the
+first place.
+
+The split already exists in this user's own setup: the workstation indexes,
+the laptop queries and crawls. Crawling never touches Ollama (see Data flow),
+so the laptop's role costs nothing in generation time. The design should
+assume that indexing and querying may run on different machines against the
+same corpus rather than assume one host does everything.
+
 ### Testing
 
 The headline test is an executable statement of the invariant: crawl a
@@ -344,6 +438,16 @@ re-crawling the entire corpus.
 
 Steps 1–2 are worth having regardless of whether the rest is completed.
 
+Steps 1–5 are unconditional wins: their cost is the same on any machine and
+they are pure byte reductions. **Step 6 (distillation) is the only step whose
+cost is hardware-dependent**, and it should be entered after measuring
+generation throughput on the machine that will actually index — not on
+whichever machine happens to be running the migration. If that measurement is
+poor, the mitigations in Components (triage gating, `qwen2:0.5b`,
+`distill_concurrency`) are the dials to turn before questioning the step.
+Step 7 depends on step 6 only in the sense that abstracts should exist before
+the text they were derived from is dropped.
+
 ## Configuration
 
 New keys under `[index.retention]`:
@@ -355,6 +459,9 @@ New keys under `[index.retention]`:
 | `excerpt_chars` | 300 | per-chunk excerpt size |
 | `changelog_max_entries` | 10 | per-page changelog cap |
 | `enable_distillation` | true | write LLM abstracts at index time |
+| `distill_model` | `triage_model` | model for abstracts; `qwen2:0.5b` for speed |
+| `distill_concurrency` | 4 | in-flight Ollama distill requests |
+| `distill_informative_only` | true | LLM abstracts only for `Informative` pages |
 
 ## Revision notes
 
@@ -369,3 +476,35 @@ with identical content both index; spool deletion made safe for shared
 content hashes; distillation moved outside the write transaction; shared zstd
 dictionary specified for the excerpt cache; invariant test corrected to
 force-expire and decompress; footprint and changelog figures reconciled.
+
+Amended 2026-08-15 after measuring indexer throughput against live Ollama and
+clarifying the target hardware:
+
+- **Tier 0 spool bound restated as two regimes** rather than "minutes to
+  hours." The bound is indexer throughput over crawler throughput, which is
+  hardware-dependent. On a CPU-bound host the indexer is ~3.5× slower than the
+  spider (~2.2 s/page vs 1.5 pages/s), so the backlog approximates the whole
+  crawl: 100k pages peaks near ~600 MB of spool and drains over days. On a GPU
+  host the indexer outruns the crawler and the original "minutes" claim holds.
+  Both numbers are stated; the transient-vs-permanent argument is unaffected.
+- **Distillation throughput mitigations designed in**, not deferred: gate LLM
+  distillation on the `Informative` triage tier (`ollama.rs:313`) so
+  Discussion/Data/Dross pages take the free meta-description-plus-headings
+  composition; a configurable `distill_model` allowing `qwen2:0.5b`; and
+  concurrent Ollama requests via `distill_concurrency`. Three new config keys.
+  A third `abstract_source` value, `'triage_gated'`, distinguishes an intended
+  non-LLM abstract from a degraded `'fallback'` one so the repair path does
+  not fire on gated pages.
+- **Hardware section added.** Measurements came from the laptop (Ryzen AI 9
+  HX 370, integrated graphics only, so Ollama is CPU-bound); the intended
+  indexing host is an RTX 5070 Ti, where `qwen2:1.5b` fits VRAM many times
+  over and distillation should fall at or below embedding cost. The section
+  connects this to the cooperative vision: the peer with the GPU absorbs
+  distillation-heavy crawling and shares the result, and derived-only exports
+  are precisely what gets shared, so concentrating heavy compute on whoever
+  owns the hardware is a property of the coop model rather than a workaround.
+  It also records the existing split — workstation indexes, laptop queries and
+  crawls — as an assumption the design should support.
+- **Rollout annotated:** steps 1–5 are unconditional wins; step 6
+  (distillation) is the only hardware-dependent step and should be entered
+  after measuring generation throughput on the machine that will index.
