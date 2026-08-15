@@ -2,6 +2,7 @@
 
 **Date:** 2026-08-15
 **Status:** Approved design, not yet implemented
+**Revised:** 2026-08-15 after code review — see Revision notes
 
 ## Problem
 
@@ -60,12 +61,14 @@ crawler still never waits on the indexer.
 zstd-compressed 300-character excerpt per chunk, sized for display rather
 than reconstruction — search already truncates to 200 characters
 (`search.rs:122`). Because it is bounded per chunk, a 40 KB essay and a 2 KB
-note cost the same.
+note cost the same. Compression uses a **shared zstd dictionary** trained
+once on a sample of excerpts and stored in a metadata row; independent
+300-byte frames do not compress meaningfully without one.
 
 **Tier 2 — Durable knowledge, forever.** Per page: URL, title, meta
 description, a ~600-character LLM-written abstract, entities, link-graph
 edges, simhash, quality score, changelog. Per chunk: an int8-quantized
-embedding and the contentless FTS index.
+embedding, a content hash, and the contentless FTS index.
 
 The invariant: **no tier holds verbatim page text without a clock on it.**
 Tier 0 expires on index, Tier 1 on TTL, Tier 2 never contained any.
@@ -85,13 +88,32 @@ Bundled SQLite is 3.46 (libsqlite3-sys 0.30.1), so FTS5
 is available. sqlite-vec 0.1.7 supports `int8[768]` natively.
 
 **`crawler/storage.rs` → spool semantics.** `ContentStorage` keeps
-content-addressing and gains `delete(hash)` and `gc(older_than)`. Smallest
-change in the design, largest effect.
+content-addressing and gains `delete(hash)` and `gc(older_than)`. Because
+the store is content-addressed and deduplicating (`storage.rs:28` writes only
+if the path is absent), N URLs with identical bodies share one spool file, so
+`delete(hash)` must not unlink while another frontier row still awaits that
+hash. Deletion is therefore conditional on no pending or in-flight frontier
+row referencing it.
+
+**`indexer/chunker.rs` → content-defined boundaries.** The current chunker is
+a fixed-stride sliding window (`chunker.rs:38-77`: `start =
+find_good_start(text, start + step)`), so chunk edges are position-derived
+and editing one paragraph shifts every subsequent boundary. Replace with
+rolling-hash (Gear/Rabin) boundaries with min/max chunk sizes, so an edit
+perturbs only its local chunk. This is what makes incremental re-embedding
+real; without it, per-chunk hashing buys nothing. Chunk IDs change, so the
+migration re-chunks and re-embeds the existing corpus.
 
 **`indexer/fts.rs` → schema v5.** Drop `pages.content`. `pages_fts` moves
-from `content='pages'` to `content='', contentless_delete=1`.
-`index_document` still receives extracted text; it passes through the
-tokenizer instead of landing in a column. BM25 ranking is unaffected.
+from `content='pages'` to `content='', contentless_delete=1`. This is not a
+one-line change: the external-content triggers at `fts.rs:237-253` must go
+(the six-argument `VALUES('delete', OLD.rowid, ...)` form is illegal under
+`contentless_delete=1`, and insert triggers cannot read a dropped column), so
+`index_document` writes `pages_fts` directly. `rebuild_fts` (`fts.rs:467`)
+and the init-time `'rebuild'` (`fts.rs:259`) are unsupported on contentless
+tables and are removed; `get_stats` (`fts.rs:455`) loses its
+`SUM(LENGTH(content))` and reports indexed-term counts instead. BM25 ranking
+is unaffected — the index itself is unchanged.
 
 **`indexer/distill.rs` (new).** `(title, headings, text) → Abstract`,
 Ollama-backed via the existing `triage_model` config. The no-Ollama fallback
@@ -99,57 +121,89 @@ is deliberately not extractive: it composes the page's own `<meta
 description>` — the summary the site published for this purpose — with its
 heading outline. The degraded path never falls back to a scraped excerpt.
 
-**`indexer/excerpt.rs` (new).** `put` / `get` / `sweep`. zstd-compressed,
-`expires_at` per row. Adds one dependency (`zstd`).
+**`indexer/excerpt.rs` (new).** `put` / `get` / `sweep`. zstd with the shared
+dictionary, `expires_at` per row. Adds one dependency (`zstd`).
 
-**`indexer/vec_store.rs` → int8.** `vec_chunks` becomes `int8[768]` with
-fixed symmetric [-1, 1] quantization; `nomic-embed-text` emits normalized
-vectors, so no per-vector scale is stored. 3072 → 768 bytes per chunk.
+**`indexer/vec_store.rs` → int8.** `vec_chunks` becomes `int8[768]`.
+Quantization is **per-dimension**, using scales calibrated from a sample at
+migration time and stored once in a metadata row (768 f32 ≈ 3 KB total).
+A fixed symmetric [-1, 1] range would be wrong: `nomic-embed-text` emits
+L2-normalized vectors whose components run ~1/√768 ≈ 0.036, so a [-1,1] step
+of 2/255 ≈ 0.0078 uses roughly ±5 of 127 available levels — about three
+effective bits. Normalization bounds the range; it does not fill it.
 
 **`indexer/search.rs` → snippet resolution chain.** Excerpt cache →
 abstract → meta description → title. Every result shows something; what it
 shows ages from their words to ours.
 
-**`indexer/export.rs` → derived-only.** Drops `content` from the export
-schema. Today `export.rs:160` ships `pages.content` to peers, meaning
-sharing an index redistributes mirrors of other people's sites. Derived-only
-exports are smaller on the wire and a more defensible thing to hand a friend.
+**`indexer/export.rs` → derived-only.** Dropping `content` from the export
+schema breaks `export.rs:65`, which rebuilds the exported FTS index via
+`VALUES('rebuild')`. The export path therefore gets its own contentless FTS
+written row-by-row rather than rebuilt, an `int8[768]` vec table
+(`export.rs:230`), and `schema_version` bumped from 3 to 5 (`export.rs:224`).
+Today's export ships `pages.content` to peers, meaning sharing an index
+redistributes mirrors of other people's sites; derived-only exports are
+smaller on the wire and a more defensible thing to hand a friend.
 
-**`main.rs` → `rhizome gc`.** Sweeps spool orphans and expired excerpts,
-runs `VACUUM`, sets `auto_vacuum=incremental`.
+**`main.rs` → `rhizome gc` and `rhizome backup`.** `gc` sweeps spool orphans
+and expired excerpts, runs `VACUUM`, sets `auto_vacuum=incremental`.
+`backup` is `VACUUM INTO <path>` (see Failure modes).
 
-**Accepted loss:** contentless FTS5 cannot do `snippet()`, so keyword hits
-lose SQLite term highlighting and use the same resolution chain.
+**Accepted losses.** Two, both in snippet quality. Contentless FTS5 cannot do
+`snippet()`, so keyword hits lose SQLite term highlighting. And the cached
+excerpt is chunk-leading rather than query-responsive: for a 1,500-character
+chunk whose matched term appears at character 900, the displayed excerpt is
+the chunk's opening text, unhighlighted. Snippets become an indication of
+what the chunk is about rather than a view of the match.
 
 ### Data flow
 
 **First crawl.** Unchanged: fetch → write spool → record `content_hash` in
 the frontier. The spider never touches Ollama and never embeds.
 
-**Indexing** (one page, one transaction): read spool → extract → simhash →
-Stage A heuristic → Stage B triage → chunk → embed → quantize → write FTS,
-vectors, entities, graph → put excerpts → distill → commit → delete spool
-file.
+**Indexing** (one page): read spool → extract → simhash → Stage A heuristic →
+Stage B triage → chunk → embed → quantize → distill → **open write
+transaction** → write FTS, vectors, entities, graph, excerpts, abstract →
+commit → delete spool file.
 
-Distillation is inline rather than queued, and the ordering is forced:
-deferring it would require keeping the text until the queue drains, which is
-the retention being eliminated. The text is already in memory at that
-instant, so the abstract costs one LLM call and zero additional disk.
-**Deferral requires retention; therefore distill now.** The cost lands on the
-indexer, which is already decoupled from the spider, so spidering stays fast.
+Distillation happens inline rather than in a deferred queue, and the ordering
+is forced: deferring it would require keeping the text until the queue
+drains, which is the retention being eliminated. The text is already in
+memory at that instant, so the abstract costs one LLM call and zero
+additional disk. **Deferral requires retention; therefore distill now.** But
+"now" means before the text leaves memory, *not* inside the write
+transaction — a multi-second Ollama call holding the SQLite write lock would
+block the crawler's frontier updates and risk `SQLITE_BUSY`. Distill first,
+then open a short transaction. The cost lands on the indexer, which is
+already decoupled from the spider, so spidering stays fast.
 
 If Ollama is unavailable the fallback abstract is written and the row marked
-`abstract_source='fallback'`; a later re-crawl upgrades it.
+`abstract_source='fallback'`.
 
-**Re-crawl, unchanged page.** The frontier already stores `content_hash`.
-Identical hash → skip indexing entirely, delete the spool file immediately.
-No extraction, no embedding, no LLM. On re-crawls of mostly-static sites this
-is the common case, making crawls faster because of this design rather than
-despite it.
+**Re-crawl, unchanged page.** Identical `content_hash` → skip indexing
+entirely and delete the spool file immediately. No extraction, no embedding,
+no LLM.
 
-**Re-crawl, changed page.** Index normally, but compare per-chunk hashes
-against stored ones and re-embed only changed chunks. A page with one edited
-paragraph costs one embedding instead of forty.
+Two corrections to the existing skip check (`engine.rs:320`) are required for
+this design, because it currently returns early on
+`is_indexed(content_hash)` alone:
+
+- The skip must not fire for rows needing repair — `abstract_source =
+  'fallback'` or a pending embed retry — or a page indexed while Ollama was
+  down keeps its degraded abstract permanently, since only a change to the
+  *site* would ever re-trigger indexing. The retry states are unreachable
+  otherwise.
+- `is_indexed` matches on `content_hash` alone, so a second URL serving
+  byte-identical content is treated as already indexed and never gets its own
+  row. It must key on `(url, content_hash)`. This is a pre-existing bug, but
+  it becomes load-bearing here: shared spool files and per-URL abstracts both
+  depend on distinct URLs getting distinct rows.
+
+**Re-crawl, changed page.** Index normally, but compare per-chunk content
+hashes against stored ones and re-embed only the chunks that actually
+changed. With content-defined boundaries a page with one edited paragraph
+costs one embedding instead of forty; with the current fixed-stride chunker
+it would cost forty, which is why the chunker change is in scope.
 
 **Change capture without the old copy.** Describing what changed normally
 requires both versions, and the old one is deliberately gone. The old
@@ -165,20 +219,27 @@ entries:
 
 A durable record of how a page evolved, in our words, with no version of the
 page retained — and a source of recency and volatility signals the current
-index lacks. The changelog is append-only and ~100 bytes per observation, but
+index lacks. The changelog is append-only at ~100 bytes per observation, and
 it is the one structure that grows with time rather than corpus size, so it
-is capped at the most recent 20 entries per page plus the first.
+is capped at the 10 most recent entries per page plus the first.
 
 ### Failure modes
 
-**Rebuilding is no longer possible locally.** Today `raw/` is a safety net:
-corrupt `index.db` and you can re-index from disk. Afterward the index is the
-primary record and the only fallback is the live web. Contentless FTS5 makes
-this concrete — `INSERT INTO pages_fts(pages_fts) VALUES('rebuild')` requires
-content. This is the real price of the design. Mitigation: `rhizome export`
-becomes a backup mechanism, not only a sharing one.
+**Rebuilding is no longer possible from derived data.** Today `raw/` is a
+safety net: corrupt `index.db` and you can re-index from disk. Afterward the
+index is the primary record. Contentless FTS5 makes this concrete —
+`INSERT INTO pages_fts(pages_fts) VALUES('rebuild')` requires content, so a
+damaged FTS index cannot be regenerated from anything Rhizome still holds.
 
-**Spool deletion.** Delete only after the index transaction commits.
+The mitigation is `rhizome backup` = `VACUUM INTO <path>`, which copies the
+database including the FTS index's own bytes, and so restores something that
+cannot be recomputed. The peer export explicitly does **not** serve this
+purpose: it is derived-only and contains no page text, so it could not
+rebuild an FTS index either. Backup and sharing are separate operations with
+separate outputs.
+
+**Spool deletion.** Delete only after the index transaction commits, and only
+when no other frontier row awaits that hash (see Components).
 `retention.spool_grace_hours` (default 24) keeps successfully-indexed files
 briefly so an extraction bug can be re-run without re-crawling; it is bounded
 by crawl rate, not corpus size, and it is a clock, so the invariant holds.
@@ -186,24 +247,25 @@ by crawl rate, not corpus size, and it is a clock, so the invariant holds.
 
 **Partial index failure.** If Ollama dies mid-run the page indexes FTS-only,
 keeps its spool file, and is marked for retry — never silently committed as
-complete. `IndexTier::FtsOnly` exists; this adds a distinct retry state so
-degraded pages surface in `rhizome list` rather than becoming a quiet hole in
-vector recall.
+complete. `IndexTier::FtsOnly` exists; this adds a distinct retry state,
+which is only reachable given the skip-path correction above, so degraded
+pages surface in `rhizome list` rather than becoming a quiet hole in vector
+recall.
 
 **GC safety.** A spool file is reaped only when its hash is referenced by a
-page committed to the index, or when it is an orphan older than the grace
-period with no frontier row awaiting it. Never reap on a size threshold —
+page committed to the index and no other frontier row awaits it, or when it
+is an orphan older than the grace period. Never reap on a size threshold —
 pressure-based deletion loses the one page that mattered.
 
 **Quantization regression.** int8 ships behind the eval harness: if recall@10
 on the existing corpus drops more than a set margin, migration refuses.
 
-**Migration is one-way and destructive.** It therefore distills before it
-deletes: for each existing page, generate the abstract from the content still
-present, then drop the column. The existing corpus converts into knowledge
-rather than merely losing its text. Runs as explicit `rhizome migrate --v5`,
-refuses without a prior `rhizome export`, and warns if Ollama is unavailable
-(every page would land on a fallback abstract).
+**Migration is one-way and destructive.** It therefore derives everything
+that needs text *before* dropping the text — see the rollout ordering, which
+exists for this reason. `rhizome migrate --v5` refuses without a prior
+`rhizome backup`, and warns if Ollama is unavailable (every page would land
+on a fallback abstract, and per the skip-path rules those pages would then
+need an explicit repair pass rather than a re-crawl).
 
 ### Footprint
 
@@ -214,49 +276,71 @@ refuses without a prior `rhizome export`, and warns if Ollama is unavailable
 | abstract | ~600 |
 | metadata (url, title, description, simhash, scores) | ~300 |
 | entities + link edges | ~300 |
-| changelog (capped at 20) | ~200 |
-| **durable total** | **~4,500** |
-| excerpt cache (30-day, zstd) | ~400 |
+| per-chunk content hashes | ~20 |
+| changelog (typical 2 entries; ~1,100 at the cap) | ~200 |
+| **durable total (typical)** | **~4,500** |
+| excerpt cache (30-day, zstd + shared dictionary) | ~500 |
 
-Against ~21 KB/page today this is ~4.3× smaller: 100k pages goes from ~2.1 GB
-to ~470 MB. The two largest survivors are the FTS index and the vectors,
-meaning disk is occupied by search structures rather than hoarded pages.
-Binary quantization with an int8 rerank pass is the next lever if another
-~1.5 KB/page is wanted later, once int8 has been measured.
+A page that changes often approaches ~5,400 bytes durable once its changelog
+fills. Against ~21 KB/page today this is ~4.2× smaller: 100k pages goes from
+~2.1 GB to ~500 MB. The two largest survivors are the FTS index and the
+vectors, meaning disk is occupied by search structures rather than hoarded
+pages. Binary quantization with an int8 rerank pass is the next lever if
+another ~1.5 KB/page is wanted later, once int8 has been measured.
 
 ### Testing
 
 The headline test is an executable statement of the invariant: crawl a
-fixture page containing a rare multi-word sentinel phrase, index it, run
-`gc`, then scan every byte in the data directory — files and raw SQLite pages
-alike — and assert the phrase does not appear. FTS5 stores tokens and
-positions in binary blobs rather than contiguous text, so this passes
-honestly for a phrase while individual terms remain indexed. If this test
-fails, the design has been violated.
+fixture page containing a rare multi-word sentinel phrase, index it, then
+scan the data directory for the phrase. Two details keep it honest:
+
+- The excerpt cache must be force-expired and swept first, since `gc` only
+  reaps *expired* rows and a 30-day TTL leaves the sentinel genuinely on disk.
+- The scan must decompress excerpt rows before matching, or zstd hides the
+  bytes and the test passes for the wrong reason — staying green even if
+  Tier 1 lost its TTL entirely.
+
+FTS5 stores tokens and positions in binary blobs rather than contiguous text,
+so a phrase scan passes honestly while individual terms remain indexed. If
+this test fails, the design has been violated.
 
 Around it:
 
-- Unit: spool delete/GC ordering, excerpt TTL sweep, int8 round-trip error
-  bounds, no-Ollama fallback abstract composition, changelog cap.
+- Unit: spool delete/GC ordering, shared-hash deletion safety, excerpt TTL
+  sweep, per-dimension int8 round-trip error bounds, no-Ollama fallback
+  abstract composition, changelog cap.
+- Chunker: an edit in the middle of a document perturbs only local chunk
+  boundaries — assert unchanged chunk hashes on either side of the edit.
 - Change capture: a v1→v2 fixture asserting a one-paragraph edit produces a
   changelog entry and triggers exactly one re-embed. `wiremock` is already a
   dev-dependency, so embed calls are countable.
+- Skip path: a page marked `abstract_source='fallback'` is re-distilled on
+  the next index run despite an unchanged `content_hash`; two distinct URLs
+  with identical content both get rows.
 - Eval: recall@10 and MRR on the existing corpus, measured before and after
-  int8 quantization and before and after contentless FTS.
+  re-chunking, int8 quantization, and contentless FTS — separately, so a
+  regression is attributable.
 - Footprint regression: index a fixture corpus, assert bytes-per-page stays
   under threshold.
 
 ### Rollout
 
-Ordered by increasing irreversibility; each step ships independently.
+Ordered by increasing irreversibility, and governed by one constraint:
+**everything that must be re-derived from page text has to land before the
+text is dropped.** Re-chunking and back-filling abstracts both read
+`pages.content`; if the column goes first, they can only be done by
+re-crawling the entire corpus.
 
 1. `rhizome gc` + `VACUUM` + `auto_vacuum=incremental` — no schema change,
    reclaims 48 MB immediately
-2. Spool drain-on-index, with grace period
-3. int8 quantization, gated on eval
-4. Excerpt cache; drop `chunk_text`
-5. Contentless FTS; drop `pages.content`; `migrate --v5`
-6. Distillation + changelog
+2. Spool drain-on-index, with grace period and shared-hash safety; skip-path
+   corrections (`(url, content_hash)`, repair states)
+3. Content-defined chunking; re-chunk and re-embed the existing corpus
+4. int8 quantization with per-dimension scales, gated on eval
+5. Excerpt cache with shared dictionary; drop `chunk_text`
+6. Distillation + changelog; back-fill abstracts for the existing corpus
+7. Contentless FTS; export path rework; drop `pages.content`;
+   `rhizome backup`; `migrate --v5`
 
 Steps 1–2 are worth having regardless of whether the rest is completed.
 
@@ -269,5 +353,19 @@ New keys under `[index.retention]`:
 | `spool_grace_hours` | 24 | keep indexed spool files this long |
 | `excerpt_ttl_days` | 30 | excerpt cache lifetime |
 | `excerpt_chars` | 300 | per-chunk excerpt size |
-| `changelog_max_entries` | 20 | per-page changelog cap |
+| `changelog_max_entries` | 10 | per-page changelog cap |
 | `enable_distillation` | true | write LLM abstracts at index time |
+
+## Revision notes
+
+Revised 2026-08-15 following code review. Material changes: rollout reordered
+so re-chunking and abstract back-fill precede dropping `pages.content`;
+content-defined chunking added to scope (the incremental re-embed claim was
+false against the fixed-stride chunker); backup separated from peer export
+via `VACUUM INTO`, since a derived-only export cannot restore an FTS index;
+int8 quantization changed from fixed [-1,1] to per-dimension scaling;
+skip-path corrections added so repair states are reachable and distinct URLs
+with identical content both index; spool deletion made safe for shared
+content hashes; distillation moved outside the write transaction; shared zstd
+dictionary specified for the excerpt cache; invariant test corrected to
+force-expire and decompress; footprint and changelog figures reconciled.
