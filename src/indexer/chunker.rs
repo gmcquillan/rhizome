@@ -6,11 +6,42 @@ pub struct Chunk {
     pub end_char: usize,
 }
 
+/// Content-defined chunker using a Gear rolling hash.
+///
+/// Boundaries are derived from the bytes themselves rather than from position,
+/// so editing one paragraph perturbs only the chunk containing it instead of
+/// shifting every boundary after it. That locality is what makes per-chunk
+/// hashing (and therefore incremental re-embedding) worth anything.
 pub struct Chunker {
-    target_tokens: usize,
-    overlap_tokens: usize,
+    min_bytes: usize,
+    max_bytes: usize,
     chars_per_token: f64,
 }
+
+/// Gear table, built at compile time with splitmix64 so it is reproducible
+/// across builds — a different table would re-chunk the entire corpus.
+const fn gear_table() -> [u64; 256] {
+    let mut table = [0u64; 256];
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut i = 0usize;
+    while i < 256 {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        table[i] = z ^ (z >> 31);
+        i += 1;
+    }
+    table
+}
+
+static GEAR: [u64; 256] = gear_table();
+
+/// 11 mask bits → one boundary every ~2048 bytes on random input.
+/// The bits sit high (32..42) because `hash = (hash << 1) ^ GEAR[b]` only
+/// mixes the last k+1 bytes into bit k; masking high bits gives the hash a
+/// ~43-byte window instead of letting the final byte decide alone.
+const BOUNDARY_MASK: u64 = 0x0000_07FF_0000_0000;
 
 /// Snap a byte offset to a valid char boundary in `text`, searching forward.
 /// Returns `text.len()` if the offset is at or past the end.
@@ -26,10 +57,11 @@ fn snap_to_char_boundary(text: &str, byte_offset: usize) -> usize {
 }
 
 impl Chunker {
-    pub fn new(target_tokens: usize, overlap_tokens: usize) -> Self {
+    pub fn new(min_bytes: usize, max_bytes: usize) -> Self {
+        assert!(min_bytes > 0 && max_bytes >= min_bytes);
         Self {
-            target_tokens,
-            overlap_tokens,
+            min_bytes,
+            max_bytes,
             // Rough estimate: average 4 characters per token for English
             chars_per_token: 4.0,
         }
@@ -40,117 +72,74 @@ impl Chunker {
             return Vec::new();
         }
 
-        let target_chars = (self.target_tokens as f64 * self.chars_per_token) as usize;
-        let overlap_chars = (self.overlap_tokens as f64 * self.chars_per_token) as usize;
-
+        let bytes = text.as_bytes();
         let mut chunks = Vec::new();
-        let mut start = 0;
-        let mut index = 0;
+        let mut start = 0usize;
+        let mut index = 0usize;
 
-        while start < text.len() {
-            let end = self.find_chunk_end(text, start, target_chars);
-            let chunk_text = text[start..end].trim().to_string();
+        while start < bytes.len() {
+            let end = self.find_boundary(text, start);
+            let slice = &text[start..end];
+            let trimmed = slice.trim();
 
-            if !chunk_text.is_empty() {
+            if !trimmed.is_empty() {
                 chunks.push(Chunk {
-                    text: chunk_text,
+                    text: trimmed.to_string(),
                     index,
                     start_char: start,
                     end_char: end,
                 });
                 index += 1;
+            } else if let Some(last) = chunks.last_mut() {
+                // Whitespace-only tail: extend the previous chunk's span so
+                // the chunks stay contiguous and cover the whole document.
+                last.end_char = end;
             }
 
-            // Move start forward, accounting for overlap
-            if end >= text.len() {
-                break;
-            }
-
-            let step = if target_chars > overlap_chars {
-                target_chars - overlap_chars
-            } else {
-                target_chars / 2
-            };
-
-            start = self.find_good_start(text, start + step);
+            start = end;
         }
 
         chunks
     }
 
-    fn find_chunk_end(&self, text: &str, start: usize, target_chars: usize) -> usize {
-        let max_end = snap_to_char_boundary(text, (start + target_chars).min(text.len()));
+    /// First cut at or after `start + min_bytes` where the rolling hash hits
+    /// the boundary mask, clamped to `max_bytes` and to a char boundary.
+    fn find_boundary(&self, text: &str, start: usize) -> usize {
+        let bytes = text.as_bytes();
+        let len = bytes.len();
 
-        // If we're at the end, just return it
-        if max_end >= text.len() {
-            return text.len();
+        let hard_max = snap_to_char_boundary(text, (start + self.max_bytes).min(len));
+        if start + self.min_bytes >= len {
+            return len;
         }
 
-        // Look for a good breaking point (sentence end, paragraph, or word boundary)
-        let search_start =
-            snap_to_char_boundary(text, if max_end > 100 { max_end - 100 } else { start });
-        let search_text = &text[search_start..max_end];
+        let scan_from = start + self.min_bytes;
+        let mut hash: u64 = 0;
 
-        // Try to find sentence boundary (. ! ?)
-        if let Some(pos) = search_text.rfind(['.', '!', '?']) {
-            let actual_pos = search_start + pos + 1;
-            // Make sure we have a reasonable chunk
-            if actual_pos > start + (target_chars / 3) {
-                return actual_pos;
+        // Prime the window over the last bytes before the scan point so the
+        // first candidate boundary sees a full window of history.
+        let prime_from = scan_from.saturating_sub(64).max(start);
+        for &b in &bytes[prime_from..scan_from] {
+            hash = (hash << 1) ^ GEAR[b as usize];
+        }
+
+        let mut i = scan_from;
+        while i < hard_max {
+            hash = (hash << 1) ^ GEAR[bytes[i] as usize];
+            i += 1;
+            if hash & BOUNDARY_MASK == 0 && text.is_char_boundary(i) {
+                return i;
             }
         }
 
-        // Try to find paragraph boundary (double newline)
-        if let Some(pos) = search_text.rfind("\n\n") {
-            let actual_pos = search_start + pos;
-            if actual_pos > start + (target_chars / 3) {
-                return actual_pos;
-            }
+        // No content-defined cut inside the size budget — take the hard max.
+        // Trailing remainder shorter than min_bytes is absorbed rather than
+        // emitted as a runt chunk.
+        if len - hard_max < self.min_bytes {
+            len
+        } else {
+            hard_max
         }
-
-        // Fall back to word boundary
-        if let Some(pos) = search_text.rfind(char::is_whitespace) {
-            return search_start + pos + 1;
-        }
-
-        max_end
-    }
-
-    fn find_good_start(&self, text: &str, approx_start: usize) -> usize {
-        let approx_start = snap_to_char_boundary(text, approx_start);
-        if approx_start >= text.len() {
-            return text.len();
-        }
-
-        // Try to start at a sentence or word boundary
-        let search_end = snap_to_char_boundary(text, (approx_start + 50).min(text.len()));
-        let search_text = &text[approx_start..search_end];
-
-        // Look for start of sentence (after . ! ? or newline)
-        for (i, ch) in search_text.char_indices() {
-            if ch == '.' || ch == '!' || ch == '?' {
-                // Skip to next non-whitespace
-                for (j, next_ch) in search_text[i + 1..].char_indices() {
-                    if !next_ch.is_whitespace() {
-                        return approx_start + i + 1 + j;
-                    }
-                }
-            }
-        }
-
-        // Fall back to word boundary
-        for (i, ch) in search_text.char_indices() {
-            if ch.is_whitespace() {
-                // Skip to next non-whitespace
-                for (j, next_ch) in search_text[i + 1..].char_indices() {
-                    if !next_ch.is_whitespace() {
-                        return approx_start + i + 1 + j;
-                    }
-                }
-            }
-        }
-
-        approx_start
     }
 
     pub fn estimate_tokens(&self, text: &str) -> usize {
@@ -159,8 +148,10 @@ impl Chunker {
 }
 
 impl Default for Chunker {
+    /// ~1–4 KB chunks, averaging ~2 KB — the same working size as the old
+    /// 500-token target, so embedding cost per page is unchanged.
     fn default() -> Self {
-        Self::new(500, 50)
+        Self::new(1024, 4096)
     }
 }
 
@@ -168,89 +159,146 @@ impl Default for Chunker {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_empty_text() {
-        let chunker = Chunker::default();
-        let chunks = chunker.chunk("");
-        assert!(chunks.is_empty());
+    /// Deterministic filler so tests don't depend on prose.
+    fn paragraphs(n: usize) -> Vec<String> {
+        (0..n)
+            .map(|i| {
+                format!(
+                    "Paragraph {} discusses a distinct topic in enough words to matter. \
+                     It repeats the identifier {} several times so the rolling hash sees \
+                     genuinely different bytes across paragraphs, and it runs long enough \
+                     that a few paragraphs exceed the minimum chunk size on their own.",
+                    i, i
+                )
+            })
+            .collect()
     }
 
     #[test]
-    fn test_short_text() {
-        let chunker = Chunker::default();
-        let chunks = chunker.chunk("Short text.");
+    fn test_empty_text() {
+        assert!(Chunker::default().chunk("").is_empty());
+    }
+
+    #[test]
+    fn test_short_text_is_one_chunk() {
+        let chunks = Chunker::default().chunk("Short text.");
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0].text, "Short text.");
         assert_eq!(chunks[0].index, 0);
     }
 
     #[test]
-    fn test_chunking_long_text() {
-        let chunker = Chunker::new(50, 10); // Small chunks for testing
-        let text = "This is a sentence. This is another sentence. And here is a third one. \
-                    More content follows here. We need enough text to create multiple chunks. \
-                    Each chunk should be around 50 tokens. This should create several chunks.";
-
-        let chunks = chunker.chunk(text);
-        assert!(chunks.len() > 1);
-
-        // Verify chunks are in order
-        for (i, chunk) in chunks.iter().enumerate() {
-            assert_eq!(chunk.index, i);
+    fn test_chunks_are_contiguous_and_ordered() {
+        let text = paragraphs(60).join("\n\n");
+        let chunks = Chunker::default().chunk(&text);
+        assert!(
+            chunks.len() > 3,
+            "expected several chunks, got {}",
+            chunks.len()
+        );
+        for (i, c) in chunks.iter().enumerate() {
+            assert_eq!(c.index, i);
         }
+        // No overlap, no gaps: each chunk starts where the last ended.
+        for w in chunks.windows(2) {
+            assert_eq!(w[0].end_char, w[1].start_char);
+        }
+        assert_eq!(chunks[0].start_char, 0);
+        assert_eq!(chunks.last().unwrap().end_char, text.len());
     }
 
     #[test]
-    fn test_chunks_have_overlap() {
-        let chunker = Chunker::new(100, 20);
-        let text = "First sentence here. Second sentence here. Third sentence here. \
-                    Fourth sentence here. Fifth sentence here. Sixth sentence here. \
-                    Seventh sentence. Eighth sentence. Ninth sentence. Tenth sentence.";
-
-        let chunks = chunker.chunk(text);
-
-        // With small target and overlap, we should have multiple chunks
-        // and some content should appear in adjacent chunks
-        if chunks.len() >= 2 {
-            // Verify chunks aren't completely disjoint
-            // (overlap should cause some character ranges to overlap)
-            for i in 0..chunks.len() - 1 {
-                // Each chunk should start before the previous ends (with overlap)
-                // This is a basic sanity check
-                assert!(chunks[i].start_char < chunks[i + 1].start_char);
-            }
+    fn test_chunks_respect_size_bounds() {
+        let text = paragraphs(80).join("\n\n");
+        let chunker = Chunker::new(1024, 4096);
+        let chunks = chunker.chunk(&text);
+        for c in chunks.iter().take(chunks.len() - 1) {
+            let len = c.end_char - c.start_char;
+            assert!(len >= 1024, "chunk shorter than min: {}", len);
+            assert!(len <= 4096, "chunk longer than max: {}", len);
         }
+    }
+
+    /// The property the whole incremental-re-embed design rests on.
+    #[test]
+    fn test_edit_perturbs_only_local_boundaries() {
+        let mut ps = paragraphs(60);
+        let before = ps.join("\n\n");
+
+        // Edit one paragraph in the middle, keeping its length similar.
+        ps[30] = "Paragraph 30 has been rewritten with completely different wording \
+                  that nonetheless occupies a comparable amount of space on the page."
+            .to_string();
+        let after = ps.join("\n\n");
+
+        let chunker = Chunker::default();
+        let a = chunker.chunk(&before);
+        let b = chunker.chunk(&after);
+
+        let texts_a: Vec<&str> = a.iter().map(|c| c.text.as_str()).collect();
+        let texts_b: Vec<&str> = b.iter().map(|c| c.text.as_str()).collect();
+
+        // Count the shared prefix and shared suffix of chunk texts.
+        let common_prefix = texts_a
+            .iter()
+            .zip(texts_b.iter())
+            .take_while(|(x, y)| x == y)
+            .count();
+        let common_suffix = texts_a
+            .iter()
+            .rev()
+            .zip(texts_b.iter().rev())
+            .take_while(|(x, y)| x == y)
+            .count();
+
+        let changed_a = texts_a.len() - common_prefix - common_suffix;
+        let changed_b = texts_b.len() - common_prefix - common_suffix;
+
+        assert!(
+            common_prefix > 0,
+            "chunks before the edit must be untouched"
+        );
+        assert!(common_suffix > 0, "chunks after the edit must be untouched");
+        assert!(
+            changed_a <= 2 && changed_b <= 2,
+            "an edit should perturb at most 2 chunks, got {} -> {}",
+            changed_a,
+            changed_b
+        );
+    }
+
+    #[test]
+    fn test_multibyte_text_never_splits_a_char() {
+        // Emoji are 4 bytes each; a naive byte cut panics on slicing.
+        let text = "日本語のテキストです。🌱".repeat(600);
+        let chunks = Chunker::new(64, 256).chunk(&text);
+        assert!(chunks.len() > 1);
+        for c in &chunks {
+            assert!(text.is_char_boundary(c.start_char));
+            assert!(text.is_char_boundary(c.end_char));
+        }
+    }
+
+    /// The Gear table is baked into every chunk boundary in the corpus, so a
+    /// change to it silently invalidates every stored chunk hash. Pin it.
+    #[test]
+    fn test_gear_table_is_deterministic() {
+        // Compile-time construction from a fixed splitmix64 seed: no rand, no
+        // build script, no environment input.
+        // Golden values, cross-checked against an independent splitmix64
+        // implementation rather than copied from this one's output.
+        assert_eq!(GEAR[0], 0x6E78_9E6A_A1B9_65F4);
+        assert_eq!(GEAR[1], 0x06C4_5D18_8009_454F);
+        assert_eq!(GEAR[255], 0xCBDC_6D34_B7C7_534D);
+        // Sanity: a degenerate all-zero or all-equal table would defeat the
+        // rolling hash entirely.
+        assert_ne!(GEAR[0], GEAR[1]);
+        assert!(GEAR.iter().all(|&x| x != 0));
     }
 
     #[test]
     fn test_estimate_tokens() {
-        let chunker = Chunker::default();
-        // ~4 chars per token
-        let tokens = chunker.estimate_tokens("This is a test");
-        assert!(tokens > 0);
-        assert!(tokens < 10);
-    }
-
-    #[test]
-    fn test_sentence_boundary_breaking() {
-        let chunker = Chunker::new(20, 5); // Very small for testing
-        let text = "First sentence. Second sentence. Third sentence.";
-
-        let chunks = chunker.chunk(text);
-
-        // Chunks should preferably end at sentence boundaries
-        for chunk in &chunks {
-            let trimmed = chunk.text.trim();
-            if !trimmed.is_empty() && chunks.len() > 1 {
-                // Most chunks should end with punctuation (sentence boundary)
-                let last_char = trimmed.chars().last().unwrap();
-                // Allow some flexibility
-                assert!(
-                    last_char == '.' || last_char == '!' || last_char == '?' || trimmed.len() < 30, // Very short chunks might not have punctuation
-                    "Chunk didn't end well: '{}'",
-                    trimmed
-                );
-            }
-        }
+        let tokens = Chunker::default().estimate_tokens("This is a test");
+        assert!(tokens > 0 && tokens < 10);
     }
 }
