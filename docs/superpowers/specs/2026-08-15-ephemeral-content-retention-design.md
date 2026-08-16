@@ -508,3 +508,238 @@ clarifying the target hardware:
 - **Rollout annotated:** steps 1–5 are unconditional wins; step 6
   (distillation) is the only hardware-dependent step and should be entered
   after measuring generation throughput on the machine that will index.
+
+## Decomposition
+
+Fourteen PR-scoped tasks, ordered by increasing irreversibility. The ordering
+constraint from Rollout is binding: everything re-derived from page text must
+land before the text is dropped. Full step-by-step detail lives in
+`docs/superpowers/plans/2026-08-15-ephemeral-content-retention.md`.
+
+Index-DB schema versions advance one per landing step, 5 through 11. The
+user-facing `rhizome migrate --v5` flag and the export format's 3→5 bump are
+unchanged from the Components section.
+
+### T1: Retention config and `rhizome gc`
+
+**Acceptance criteria**
+- [ ] `[index.retention]` parses all eight keys with the documented defaults
+- [ ] `IndexConfig::distill_model()` falls back to `triage_model` when unset
+- [ ] `rhizome gc` sets `auto_vacuum=incremental` and runs `VACUUM` on both DBs
+- [ ] `gc` reports bytes reclaimed per database and is a no-op on missing paths
+- [ ] Running `gc` on the live install reclaims the `crawl.db` freelist
+
+**Scope** `src/config.rs`, `src/gc.rs` (new), `src/lib.rs`, `src/main.rs`
+
+**Depends on** none
+
+**Out of scope** spool and excerpt sweeping (T3, T7 wire them into `run_gc`)
+
+### T2: Skip-path corrections
+
+**Acceptance criteria**
+- [ ] `FtsIndex::is_indexed` keys on `(url, content_hash)`, not the hash alone
+- [ ] Two distinct URLs serving byte-identical content each get their own row
+- [ ] An `index_state = 'needs_repair'` row is not treated as indexed
+- [ ] `urls_needing_repair()` lists degraded rows
+- [ ] Schema version 5
+
+**Scope** `src/indexer/fts.rs`, `src/indexer/engine.rs`, `src/indexer/mod.rs`
+
+**Depends on** none
+
+**Out of scope** `abstract_source` as a repair trigger — added in T8
+
+### T3: Spool drain-on-index
+
+**Acceptance criteria**
+- [ ] `ContentStorage::delete`/`age`/`gc` exist; deleting an absent hash is not an error
+- [ ] `gc` never removes a hash still referenced by a pending or in-flight frontier row
+- [ ] `gc` respects `spool_grace_hours` and never reaps on a size threshold
+- [ ] The indexer deletes a page's spool file only after its index write commits
+- [ ] `--keep-spool` disables reaping; read-only engine users never reap
+
+**Scope** `src/crawler/storage.rs`, `src/indexer/engine.rs`, `src/gc.rs`, `src/main.rs`
+
+**Depends on** T1, T2
+
+**Out of scope** keeping the spool file for degraded pages — added in T8
+
+### T4: Content-defined chunking
+
+**Acceptance criteria**
+- [ ] Boundaries come from a Gear rolling hash with min/max size clamps
+- [ ] A one-paragraph edit mid-document perturbs at most two chunks, with chunks unchanged on both sides
+- [ ] Chunks are contiguous and ordered, with no overlap and no gaps
+- [ ] Multi-byte text never splits a character
+- [ ] The Gear table is deterministic across builds
+- [ ] Pre-change eval baseline recorded
+
+**Scope** `src/indexer/chunker.rs`, `src/indexer/engine.rs`, `eval/baseline.json`
+
+**Depends on** none
+
+**Out of scope** re-chunking the existing corpus — that is T5
+
+### T5: Per-chunk hashes and incremental re-embed
+
+**Acceptance criteria**
+- [ ] `Chunk` and `IndexedChunk` carry a content-derived hash
+- [ ] Unchanged chunks reuse their stored embedding instead of re-embedding
+- [ ] A one-paragraph edit costs at most two embeddings
+- [ ] `rhizome migrate --rechunk` re-chunks and re-embeds the corpus from `pages.content`
+- [ ] The migration refuses to run once `pages.content` is gone
+- [ ] Post-migration eval within 0.02 nDCG@10 of the T4 baseline
+- [ ] Schema version 6
+
+**Scope** `src/indexer/{chunker,vec_store,fts,engine,migrate,mod}.rs`, `src/main.rs`, `tests/incremental_reembed.rs`
+
+**Depends on** T4
+
+**Out of scope** changelog entries for changed pages — that is T10
+
+### T6: int8 quantization with per-dimension scales
+
+**Acceptance criteria**
+- [ ] Scales are calibrated per dimension from a sampled corpus, not fixed to [-1, 1]
+- [ ] Round-trip cosine similarity stays above 0.999 on normalized vectors
+- [ ] Scales persist in `index_metadata` and are applied to query vectors too
+- [ ] `vec_chunks` is declared `int8[768]`
+- [ ] `rhizome migrate --int8` reports the scale uniformity ratio
+- [ ] Eval gate: migration is reverted if recall regresses beyond the set margin
+- [ ] Schema version 7
+
+**Scope** `src/indexer/{quantize,vec_store,fts,migrate,ollama,mod}.rs`, `src/main.rs`
+
+**Depends on** T5
+
+**Out of scope** binary quantization with an int8 rerank pass — a later lever
+
+### T7: Excerpt cache with a shared zstd dictionary
+
+**Acceptance criteria**
+- [ ] One bounded excerpt per chunk, truncated on a character boundary
+- [ ] Compression uses a dictionary trained once and stored in `index_metadata`
+- [ ] Dictionary compression beats standalone frames on a sample excerpt
+- [ ] Expired rows read as absent and are removed by `sweep`
+- [ ] `rhizome gc` sweeps expired excerpts
+- [ ] `chunks.chunk_text` is dropped after back-fill
+- [ ] Opening the cache without a trained dictionary fails loudly
+- [ ] Schema version 8
+
+**Scope** `Cargo.toml`, `src/indexer/{excerpt,vec_store,fts,engine,migrate,mod}.rs`, `src/gc.rs`, `src/main.rs`
+
+**Depends on** T5, T6
+
+**Out of scope** query-responsive excerpts — accepted loss, excerpts are chunk-leading
+
+### T8: Distillation
+
+**Acceptance criteria**
+- [ ] LLM distillation runs only for `Informative` pages when `distill_informative_only`
+- [ ] Non-informative pages record `abstract_source = 'triage_gated'` and are terminal
+- [ ] Ollama failure records `'fallback'`, which makes the page eligible for repair
+- [ ] The non-LLM fallback composes meta description plus headings, never page text
+- [ ] `is_indexed` returns false for `'fallback'` rows; `'triage_gated'` rows are skipped normally
+- [ ] Degraded pages keep their spool file
+- [ ] `rhizome migrate --abstracts` back-fills from `pages.content` and warns if all pages degrade
+- [ ] Distill throughput measured on the target indexing host
+- [ ] Schema version 9
+
+**Scope** `src/indexer/{distill,ollama,fts,engine,vec_store,migrate,mod}.rs`, `src/main.rs`
+
+**Depends on** T2, T7
+
+**Out of scope** concurrency across pages — that is T9
+
+### T9: Concurrent index pipeline
+
+**Acceptance criteria**
+- [ ] `index_page` splits into an async `prepare_page` and a sync `commit_page`
+- [ ] Preparation runs up to `distill_concurrency` pages at once; commits stay serial
+- [ ] No Ollama call happens inside the write transaction
+- [ ] Measured pages/s improves at concurrency 4 versus 1
+- [ ] Indexing concurrently with a live crawl produces no `SQLITE_BUSY`
+
+**Scope** `src/indexer/engine.rs`
+
+**Depends on** T8
+
+**Out of scope** spawning commits onto other tasks — the connection is not `Sync` by design
+
+### T10: Page changelog
+
+**Acceptance criteria**
+- [ ] Entries record kind, simhash distance, and a delta note written from the previous abstract
+- [ ] The cap keeps the N most recent entries plus the first, per page
+- [ ] Notes are bounded to roughly 100 bytes
+- [ ] A v1→v2 edit produces exactly one `changed` entry
+- [ ] `rhizome list --verbose` renders a page's history
+- [ ] Schema version 10
+
+**Scope** `src/indexer/{changelog,fts,engine,mod}.rs`, `src/main.rs`, `tests/incremental_reembed.rs`
+
+**Depends on** T8
+
+**Out of scope** exposing changelog data through search ranking
+
+### T11: `rhizome backup`
+
+**Acceptance criteria**
+- [ ] `VACUUM INTO` produces a copy whose FTS index is searchable without a rebuild
+- [ ] Backup refuses to overwrite an existing file
+- [ ] A `last_backup_at` marker is recorded in `index_metadata`
+- [ ] Output states plainly that a peer export is not a backup
+
+**Scope** `src/backup.rs` (new), `src/lib.rs`, `src/main.rs`
+
+**Depends on** T6
+
+**Out of scope** scheduled or automatic backups
+
+### T12: Contentless FTS and dropping `pages.content`
+
+**Acceptance criteria**
+- [ ] `pages_fts` is `content=''` with `contentless_delete=1`; external-content triggers are gone
+- [ ] `index_document` writes `pages_fts` directly and replaces stale rows on re-index
+- [ ] `pages.content` is dropped; `rebuild_fts` is removed
+- [ ] `get_stats` reports distinct indexed terms instead of a byte total
+- [ ] Keyword search and BM25 ranking are unaffected
+- [ ] `migrate --v5` refuses without a prior backup, and refuses when most abstracts are degraded
+- [ ] Schema version 11
+
+**Scope** `src/indexer/{fts,migrate,engine}.rs`, `src/main.rs`
+
+**Depends on** T8, T10, T11
+
+**Out of scope** FTS `snippet()` highlighting — accepted loss
+
+### T13: Derived-only export
+
+**Acceptance criteria**
+- [ ] The export schema has no `content` column, no `chunk_text`, and no excerpts table
+- [ ] The exported FTS index is written row-by-row, not rebuilt, and is searchable
+- [ ] Exported vectors are `int8[768]`
+- [ ] Abstracts travel; excerpts never do
+- [ ] Export format version is 5 in both `schema_version` and `metadata`
+
+**Scope** `src/indexer/export.rs`, `src/main.rs`
+
+**Depends on** T12
+
+**Out of scope** changing the import path's schema handling beyond confirming it accepts the format
+
+### T14: Retention invariant and footprint regression tests
+
+**Acceptance criteria**
+- [ ] A sentinel phrase crawled and indexed is absent from every byte under the data dir after force-expiry and `gc`
+- [ ] The scan decompresses excerpt rows before matching
+- [ ] The page remains findable by a single term after its text is gone
+- [ ] Bytes-per-page stays under the documented ceiling on a fixture corpus
+- [ ] The tests assert `pages.content` and `chunks.chunk_text` have not returned
+
+**Scope** `tests/retention_invariant.rs`, `tests/footprint_regression.rs`
+
+**Depends on** T13
+
+**Out of scope** corpus coverage work — the real daily-driver blocker, tracked separately
