@@ -74,29 +74,36 @@ impl Chunker {
 
         let bytes = text.as_bytes();
         let mut chunks = Vec::new();
-        let mut start = 0usize;
+        let mut cursor = 0usize;
+        // Start of the region no emitted chunk covers yet. It trails `cursor`
+        // only while leading whitespace is being carried forward.
+        let mut pending_start = 0usize;
         let mut index = 0usize;
 
-        while start < bytes.len() {
-            let end = self.find_boundary(text, start);
-            let slice = &text[start..end];
-            let trimmed = slice.trim();
+        while cursor < bytes.len() {
+            let end = self.find_boundary(text, cursor);
+            let trimmed = text[pending_start..end].trim();
 
             if !trimmed.is_empty() {
                 chunks.push(Chunk {
                     text: trimmed.to_string(),
                     index,
-                    start_char: start,
+                    start_char: pending_start,
                     end_char: end,
                 });
                 index += 1;
+                pending_start = end;
             } else if let Some(last) = chunks.last_mut() {
                 // Whitespace-only tail: extend the previous chunk's span so
                 // the chunks stay contiguous and cover the whole document.
                 last.end_char = end;
+                pending_start = end;
             }
+            // Whitespace-only *lead*, with no previous chunk to absorb it:
+            // leave `pending_start` behind so the first real chunk still
+            // covers from byte 0 rather than silently dropping the span.
 
-            start = end;
+            cursor = end;
         }
 
         chunks
@@ -108,8 +115,10 @@ impl Chunker {
         let bytes = text.as_bytes();
         let len = bytes.len();
 
-        let hard_max = snap_to_char_boundary(text, (start + self.max_bytes).min(len));
-        if start + self.min_bytes >= len {
+        // Saturating: `max_bytes` may legitimately be near usize::MAX, and the
+        // clamp to `len` happens after the add.
+        let hard_max = snap_to_char_boundary(text, start.saturating_add(self.max_bytes).min(len));
+        if start.saturating_add(self.min_bytes) >= len {
             return len;
         }
 
@@ -294,6 +303,49 @@ mod tests {
         // rolling hash entirely.
         assert_ne!(GEAR[0], GEAR[1]);
         assert!(GEAR.iter().all(|&x| x != 0));
+    }
+
+    /// `start + max_bytes` must not overflow before the `.min(len)` clamp.
+    /// The first call starts at 0 and is safe; the second is not.
+    #[test]
+    fn test_extreme_bounds_do_not_overflow() {
+        let text = paragraphs(200).join("\n\n");
+        let chunks = Chunker::new(1, usize::MAX).chunk(&text);
+        assert_eq!(chunks.last().unwrap().end_char, text.len());
+    }
+
+    /// A document may begin with more whitespace than a whole chunk holds.
+    /// There is no previous chunk to absorb it, so coverage from byte 0 has
+    /// to be carried forward instead of dropped.
+    #[test]
+    fn test_leading_whitespace_keeps_coverage_from_zero() {
+        let lead: String = " \t\n\r".repeat(1276); // 5104 bytes > max_bytes
+        let text = format!("{}real content here", lead);
+        let chunks = Chunker::default().chunk(&text);
+        assert!(!chunks.is_empty());
+        assert_eq!(chunks[0].start_char, 0, "leading whitespace was dropped");
+        assert_eq!(chunks.last().unwrap().end_char, text.len());
+        assert_eq!(chunks[0].text, "real content here");
+    }
+
+    /// The spec'd multi-byte test happens to hit only the `max_bytes` clamp.
+    /// Exercise the rolling-hash boundary path on multi-byte text too, since
+    /// that is where the char-boundary guard actually lives.
+    #[test]
+    fn test_multibyte_safe_on_hash_derived_boundaries() {
+        let text = "日本語のテキストです。🌱".repeat(4000);
+        let chunks = Chunker::default().chunk(&text);
+        assert!(chunks.len() > 1);
+        for c in &chunks {
+            assert!(text.is_char_boundary(c.start_char));
+            assert!(text.is_char_boundary(c.end_char));
+        }
+        // Contiguous and complete.
+        for w in chunks.windows(2) {
+            assert_eq!(w[0].end_char, w[1].start_char);
+        }
+        assert_eq!(chunks[0].start_char, 0);
+        assert_eq!(chunks.last().unwrap().end_char, text.len());
     }
 
     #[test]
